@@ -8,7 +8,8 @@
 
 import { keyOf } from '../../core/value.js';
 import { groundValue } from './types.js';
-import { allVars, patternVarsOf, safetyTermFlow, sortedVars } from './safety-terms.js';
+import { allVars, bindableVarsKnown, isGroundKey, sortedVars } from './safety-terms.js';
+import { patternVarsOf, safetyTermFlow } from './safety-term-flow.js';
 import { isCall, patternVars } from './reorder.js';
 
 function patternPositionVars(term, known, cx) {
@@ -40,26 +41,53 @@ function patternPositionVars(term, known, cx) {
 // The variables matching `pattern` against `term` binds, given the variables in `known`:
 // a variable binds when the term facing it is groundable, an array's elements bind
 // against their counterparts, an object's values against the same key's.
+function walkObjectPattern(p, t, walk) {
+  // Only a value under a ground key binds, and only against the same ground key:
+  // a variable key on either side binds nothing under it, and a ground key the
+  // term lacks blocks the whole object.
+  const matched = [];
+  let blocked = false;
+  for (const [k, v] of p.entries) {
+    if (k.kind === 'Var') {
+      const entry = t.entries.find(([tk]) => tk.kind === 'Var' && tk.name === k.name);
+      if (entry !== undefined) matched.push([v, entry[1]]);
+      continue;
+    }
+    if (!isGroundKey(k)) continue;
+    const key = groundValue(k);
+    const entry = t.entries.find(([tk]) => {
+      const tv = groundValue(tk);
+      return key !== undefined && tv !== undefined && keyOf(tv) === keyOf(key);
+    });
+    if (entry === undefined) blocked = true;
+    else matched.push([v, entry[1]]);
+  }
+  if (!blocked) for (const [v, tv] of matched) walk(v, tv);
+}
+
+function bindUnknownShape(p, t, known, out) {
+  // A term of a known, different shape (a scalar, a set, the other composite) can
+  // never match the pattern, so it binds nothing: `[y] = 2` leaves y unsafe. Only
+  // a term whose shape is unknown (a variable, a ref, a call) or a comprehension
+  // of the pattern's own kind binds.
+  const unknownShape = t.kind === 'Var' || t.kind === 'Ref' || t.kind === 'Call' || t.kind === 'Template' ||
+    (p.kind === 'ArrayTerm' && t.kind === 'ArrayCompr') || (p.kind === 'ObjectTerm' && t.kind === 'ObjectCompr');
+  if (unknownShape && allVars(t).every((v) => known.has(v))) {
+    for (const name of bindableVarsKnown(p, known)) out.add(name);
+  }
+}
+
 export function bindVars(pattern, term, known, cx) {
   const out = new Set();
-  const groundable = (t) => allVars(t).every((v) => known.has(v));
   const walk = (p, t) => {
     if (p.kind === 'Var') {
       if (patternPositionVars(t, known, cx).every((v) => known.has(v))) out.add(p.name);
     } else if (p.kind === 'ArrayTerm' && t.kind === 'ArrayTerm') {
       if (p.items.length === t.items.length) p.items.forEach((item, i) => walk(item, t.items[i]));
     } else if (p.kind === 'ObjectTerm' && t.kind === 'ObjectTerm') {
-      for (const [k, v] of p.entries) {
-        const key = groundValue(k);
-        const entry = t.entries.find(([tk]) => {
-          const tv = groundValue(tk);
-          return key !== undefined && tv !== undefined ? keyOf(tv) === keyOf(key) : tk.kind === 'Var' && k.kind === 'Var' && tk.name === k.name;
-        });
-        if (entry !== undefined) walk(v, entry[1]);
-        else if (groundable(t)) for (const name of patternVars(v)) out.add(name);
-      }
-    } else if (p.kind === 'ArrayTerm' || p.kind === 'ObjectTerm' || p.kind === 'SetTerm') {
-      if (groundable(t)) for (const name of patternVars(p)) out.add(name);
+      walkObjectPattern(p, t, walk);
+    } else if (p.kind === 'ArrayTerm' || p.kind === 'ObjectTerm') {
+      bindUnknownShape(p, t, known, out);
     }
   };
   walk(pattern, term);
@@ -109,9 +137,9 @@ export function memberOrder(term, inQuery) {
   const domainVars = sortedVars(allVars(domain));
   if (!inQuery) {
     if (domain.kind === 'Ref' || domain.kind === 'Var') {
-      return [...outVars, ...sortedVars([...elemVars, ...domainVars])];
+      return [...sortedVars([...elemVars, ...domainVars]), ...outVars];
     }
-    return [...outVars, ...elemVars, ...domainVars];
+    return [...elemVars, ...domainVars, ...outVars];
   }
   if (arity === 3) return ['_', ...elemVars, ...domainVars];
   if (domain.kind === 'Ref' && domain.head.kind === 'Var' && domain.head.name !== 'data' && domain.head.name !== 'input') {
@@ -125,32 +153,41 @@ export function memberOrder(term, inQuery) {
   return ['_', ...elemVars, ...domainVars];
 }
 
-export function safetyEveryFlow(lit, produced, cx, inQuery = false) {
+export function safetyEveryFlow(lit, produced, cx, inQuery = false, plain = new Set()) {
   const required = new Set();
   const produces = new Set();
-  const domFlow = safetyTermFlow(lit.domain, produced, cx);
+  const domFlow = safetyTermFlow(lit.domain, produced, cx, plain);
   for (const v of domFlow.required) required.add(v);
   for (const v of domFlow.produces) produces.add(v);
-  const domSafe = [...domFlow.required].every((v) => produced.has(v));
+  // The every's key and value variables are produced by the every itself, whatever
+  // the domain's safety: `every v in xs { v = y }` leaves xs unsafe alone.
   const innerInit = new Set(produced);
-  if (domSafe) for (const v of patternVarsOf(lit)) innerInit.add(v);
-  const inner = cx.safetyBody(lit.body, innerInit, cx, inQuery);
+  for (const v of patternVarsOf(lit)) innerInit.add(v);
+  const inner = cx.safetyBody(lit.body, innerInit, cx, inQuery, plain);
   for (const v of inner.unsafe) required.add(v);
-  if (!domSafe) for (const v of patternVarsOf(lit)) required.add(v);
-  const order = [...sortedVars(patternVarsOf(lit)), ...sortedVars(allVars(lit.domain)), ...inner.unsafe];
-  return { required, produces, order };
+  const order = [...sortedVars(allVars(lit.domain)), ...inner.unsafe];
+  const orderPos = [
+    ...sortedVars(allVars(lit.domain)).map((name) => ({ name, seq: lit._seq ?? 0 })),
+    ...inner.unsafePos,
+  ];
+  return { required, produces, order, orderPos, plain: new Set(domFlow.produces) };
 }
 
-export function safetyOrFlow(lit, produced, cx, inQuery = false) {
+export function safetyOrFlow(lit, produced, cx, inQuery = false, plain = new Set()) {
   const required = new Set();
   const produces = new Set();
-  const sides = [lit.left, lit.right].map((side) => cx.safetyBody(side, produced, cx, inQuery));
+  const plainOut = new Set();
+  const sides = [lit.left, lit.right].map((side) => cx.safetyBody(side, produced, cx, inQuery, plain));
   for (const side of sides) for (const v of side.unsafe) required.add(v);
   for (const v of sides[0].produced) {
     if (!produced.has(v) && sides[1].produced.has(v)) produces.add(v);
   }
+  for (const v of sides[0].plain) {
+    if (!plain.has(v) && sides[1].plain.has(v)) plainOut.add(v);
+  }
   const order = [...sides[0].unsafe, ...sides[1].unsafe];
-  return { required, produces, order };
+  const orderPos = [...sides[0].unsafePos, ...sides[1].unsafePos];
+  return { required, produces, order, orderPos, plain: plainOut };
 }
 
 export function isAssignExpr(lit) {

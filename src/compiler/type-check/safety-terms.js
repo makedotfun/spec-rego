@@ -8,8 +8,6 @@
 
 import { keyOf } from '../../core/value.js';
 import { groundValue } from './types.js';
-import { catalogueEntry } from '../../core/catalogue.js';
-import { patternVars } from './reorder.js';
 
 export function patternMatches(pattern, rhs) {
   if (pattern.kind === 'ArrayTerm') {
@@ -19,7 +17,8 @@ export function patternMatches(pattern, rhs) {
   }
   if (pattern.kind === 'ObjectTerm') {
     for (const [k, v] of pattern.entries) {
-      if (k.kind === 'Var') return false;
+      // A non-ground key binds nothing, but the pattern can still match the shape.
+      if (!isGroundKey(k)) continue;
       if (rhs.kind === 'ObjectTerm') {
         const key = groundValue(k);
         if (key === undefined) continue;
@@ -57,6 +56,55 @@ export function eqPatternMatches(a, b) {
     return sideOk(a, b) && sideOk(b, a);
   }
   return true;
+}
+
+// The variables a pattern binds when matched: array elements and object values under
+// ground keys bind; set elements and object key variables (and values under them) never
+// do, as OPA's safety stage judges object and set unification.
+export function bindableVars(pattern, out = []) {
+  if (!pattern || typeof pattern !== 'object') return out;
+  switch (pattern.kind) {
+    case 'Var':
+      out.push(pattern.name);
+      break;
+    case 'ArrayTerm':
+      for (const item of pattern.items) bindableVars(item, out);
+      break;
+    case 'ObjectTerm':
+      for (const [k, v] of pattern.entries) {
+        if (isGroundKey(k)) bindableVars(v, out);
+      }
+      break;
+    default:
+      break;
+  }
+  return out;
+}
+
+export function isGroundKey(k) {
+  return groundValue(k) !== undefined || allVars(k).length === 0;
+}
+
+// The bindable variables of a pattern matched against a term of unknown shape: an
+// object value binds when its key is safe (every variable in it known).
+export function bindableVarsKnown(pattern, known, out = []) {
+  if (!pattern || typeof pattern !== 'object') return out;
+  switch (pattern.kind) {
+    case 'Var':
+      out.push(pattern.name);
+      break;
+    case 'ArrayTerm':
+      for (const item of pattern.items) bindableVarsKnown(item, known, out);
+      break;
+    case 'ObjectTerm':
+      for (const [k, v] of pattern.entries) {
+        if (allVars(k).every((name) => known.has(name))) bindableVarsKnown(v, known, out);
+      }
+      break;
+    default:
+      break;
+  }
+  return out;
 }
 
 export function objectPatternVarKeys(pattern, out = []) {
@@ -150,124 +198,3 @@ export function sortedVars(vars) {
   return [...new Set(vars)].sort();
 }
 
-// A term's safety flow: the variables it requires and the ones it produces when those are
-// met (a ref's segment variables when its head is safe, a call's output pattern when its
-// inputs are).
-export function safetyTermFlow(term, produced, cx) {
-  const state = { required: new Set(), produces: new Set(), requiredOcc: new Set(), produced, cx };
-  walkTerm(term, state);
-  // A segment variable that also occurs in a required position of the same term is
-  // required, not produced: the ref segment does not bind it for the other occurrence.
-  for (const v of [...state.produces]) {
-    if (state.requiredOcc.has(v) && !produced.has(v)) state.produces.delete(v);
-  }
-  for (const v of state.produces) state.required.delete(v);
-  return { required: state.required, produces: state.produces };
-}
-
-function walkTerm(node, state) {
-  if (!node || typeof node !== 'object') return;
-  switch (node.kind) {
-    case 'Var':
-      if (!state.produced.has(node.name)) {
-        state.required.add(node.name);
-        state.requiredOcc.add(node.name);
-      }
-      break;
-    case 'Ref':
-      walkRef(node, state);
-      break;
-    case 'Call':
-      walkCall(node, state);
-      break;
-    case 'ArrayTerm':
-    case 'SetTerm':
-      for (const item of node.items) walkTerm(item, state);
-      break;
-    case 'ObjectTerm':
-      for (const [k, v] of node.entries) {
-        walkTerm(k, state);
-        walkTerm(v, state);
-      }
-      break;
-    case 'ArrayCompr':
-    case 'SetCompr':
-    case 'ObjectCompr':
-      walkCompr(node, state);
-      break;
-    case 'Template':
-      for (const part of node.parts) if (typeof part !== 'string') walkTerm(part, state);
-      break;
-    default:
-      break;
-  }
-}
-
-function walkRef(node, state) {
-  let headSafe;
-  if (node.head.kind === 'Var') {
-    headSafe = state.produced.has(node.head.name) || node.head.name === 'data' || node.head.name === 'input' ||
-      catalogueEntry(node.head.name) !== undefined;
-    if (!headSafe) state.required.add(node.head.name);
-  } else {
-    const before = state.required.size;
-    walkTerm(node.head, state);
-    headSafe = state.required.size === before;
-  }
-  for (const seg of node.path) {
-    if (seg.kind === 'Var') {
-      if (headSafe) state.produces.add(seg.name);
-      else state.required.add(seg.name);
-    } else walkTerm(seg, state);
-  }
-}
-
-function walkCall(node, state) {
-  const arity = node.target?.kind === 'builtin'
-    ? catalogueArity(node.target.name)
-    : node.target?.kind === 'function' ? functionArity(node, state.cx) : undefined;
-  const hasOut = arity !== undefined && node.args.length === arity + 1;
-  const inputs = hasOut ? node.args.slice(0, arity) : node.args;
-  if (node.fn.kind === 'Ref') {
-    for (const seg of node.fn.path) walkTerm(seg, state);
-  } else walkTerm(node.fn, state);
-  for (const arg of inputs) walkTerm(arg, state);
-  if (hasOut) {
-    const outVars = patternVars(node.args[arity]);
-    const inputsSafe = [...state.required].every((v) => state.produced.has(v));
-    walkTerm(node.args[arity], state);
-    for (const v of outVars) {
-      state.required.delete(v);
-      if (inputsSafe) {
-        state.produces.add(v);
-        state.requiredOcc.delete(v);
-      } else state.required.add(v);
-    }
-  }
-}
-
-function walkCompr(node, state) {
-  const inner = state.cx.safetyBody(node.body, state.produced, state.cx);
-  for (const v of inner.unsafe) state.required.add(v);
-  const terms = node.kind === 'ObjectCompr' ? [node.key, node.value] : [node.term];
-  for (const t of terms) {
-    for (const v of allVars(t)) if (!inner.produced.has(v)) state.required.add(v);
-  }
-}
-
-export function catalogueArity(name) {
-  return catalogueEntry(name)?.arity;
-}
-
-export function functionArity(node, cx) {
-  const rs = cx.nodeAt(cx.tree, node.target.path)?.rules;
-  return rs?.rules[0]?.args?.length ?? rs?.default?.args?.length;
-}
-
-// A literal's safety flow: the variables it requires, the ones it produces when safe, the
-// ones unsafe however the body reorders (an object pattern's variable keys), and the
-// order OPA reports its unsafe variables in (each side's variables sorted).
-
-export function patternVarsOf(lit) {
-  return [...(lit.key ? patternVars(lit.key) : []), ...patternVars(lit.value)];
-}

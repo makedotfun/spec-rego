@@ -21,6 +21,11 @@ export function rollback(mark) {
   while (journal.length > mark) journal.pop().bound = null;
 }
 
+/** Makes every binding since `mark` permanent by dropping its undo entry. */
+export function commitJournal(mark) {
+  journal.length = mark;
+}
+
 function collectPlaceholders(t, out, seen) {
   if (t.t === 'var') {
     if (t.placeholder) out.push(t);
@@ -64,9 +69,7 @@ export function unify(a, b) {
   return unifyInner(a, b, new Set());
 }
 
-function unifyInner(a, b, seen) {
-  a = deref(a);
-  b = deref(b);
+function bindVarSide(a, b) {
   if (a.t === 'var' && a.placeholder && b.t !== 'var') return true;
   if (b.t === 'var' && b.placeholder && a.t !== 'var') return true;
   if (a === b) return true;
@@ -78,6 +81,15 @@ function unifyInner(a, b, seen) {
     bind(b, a);
     return true;
   }
+  return null;
+}
+
+function unifyInner(a, b, seen) {
+  a = deref(a);
+  b = deref(b);
+  const pre = bindVarSide(a, b);
+  if (pre !== null) return pre;
+  if (a.t === 'function' || b.t === 'function') return a.t === b.t;
   if (a.t === 'any' || b.t === 'any') return true;
   if (a.t === 'union' || b.t === 'union') return unifyUnion(a, b, seen);
   if (a.t !== b.t) return false;

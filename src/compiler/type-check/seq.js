@@ -4,6 +4,11 @@
 
 import { compareStrings } from '../../core/value.js';
 
+/** Assigns every node its source-order index, for merging stage errors by position. */
+export function assignSeqProgram(program) {
+  assignSeq(program, { ordered: sortedModules(program) });
+}
+
 /** The modules in the file-name order the modules stage reads them. */
 export function sortedModules(program) {
   return program.modules

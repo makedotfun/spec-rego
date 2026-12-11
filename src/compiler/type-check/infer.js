@@ -42,18 +42,26 @@ export function typeOf(term, env, cx) {
       return STRING;
     case 'ArrayCompr':
     case 'SetCompr': {
+      // A comprehension is checked in full even inside an every body.
+      const wasCheckOnly = cx.checkOnly;
+      cx.checkOnly = false;
       const child = new Map(env);
       cx.checkBody(term.body, child, cx.outerNames(env));
       const of = typeOf(term.term, child, cx);
+      cx.checkOnly = wasCheckOnly;
       return term.kind === 'SetCompr' ? { t: 'set', of } : { t: 'array', elems: null, of };
     }
     case 'ObjectCompr': {
+      const wasCheckOnly = cx.checkOnly;
+      cx.checkOnly = false;
       const child = new Map(env);
       cx.checkBody(term.body, child, cx.outerNames(env));
-      return {
+      const out = {
         t: 'object', entries: null, dyn: true, optStatic: false,
         keyOfT: typeOf(term.key, child, cx), valOf: typeOf(term.value, child, cx),
       };
+      cx.checkOnly = wasCheckOnly;
+      return out;
     }
     default:
       return ANY;
@@ -117,14 +125,14 @@ function dataRefType(term, env, cx) {
 function nodeValueType(node, term, cx) {
   if (node === cx.tree) return ANY;
   if (node.rules?.kind === 'function') {
-    cx.record(term, `function ${refText(term)} used as reference, not called`);
+    cx.record(term, `function ${refText(term, cx)} used as reference, not called`);
     return FUNCTION;
   }
   return node.rules ? cx.ruleSetType(node) : cx.extentType(node);
 }
 
 function functionRef(term, from, env, cx) {
-  cx.record(term, `function ${refText(term)} used as reference, not called`);
+  cx.record(term, `function ${refText(term, cx)} used as reference, not called`);
   for (let i = from; i < term.path.length; i++) {
     if (term.path[i].kind !== 'Var') typeOf(term.path[i], env, cx);
   }
@@ -143,7 +151,7 @@ function walkSegs(base, term, i, env, cx) {
     const next = segType(cur, seg, term, env, cx);
     if (next === null) {
       const suffix = cx.refSuffix?.term === term ? cx.refSuffix.suffix : '';
-      cx.record(term, `undefined ref: ${refText(term)}${suffix}`);
+      cx.record(term, `undefined ref: ${refText(term, cx)}${suffix}`);
       failed = true;
       cur = ANY;
     } else cur = next;

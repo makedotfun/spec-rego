@@ -20,6 +20,15 @@ function compileError(query, message) {
   });
 }
 
+// A refusal of L035-type-check's stages: OPA rejects these at compile time, where the
+// runtime unification alone would answer no rows.
+function stageError(query, code, message) {
+  assert.throws(() => run(query), (err) => {
+    assert.deepEqual([err.name, err.code, err.message], ['RegoError', code, message]);
+    return true;
+  });
+}
+
 test('a variable on either side', () => {
   assert.equal(run('x = 1'), '[{"bindings":{"x":1},"expressions":[{"text":"x = 1","value":true}]}]');
   assert.deepEqual(bindings('1 = x'), ['{"x":1}']);
@@ -38,8 +47,8 @@ test('no variable: plain equality by value', () => {
   assert.deepEqual(bindings('"a" = "a"; null = null; [1, {"a": {2, 3}}] = [1, {"a": {3, 2}}]'), ['{}']);
   assert.deepEqual(bindings('input.a[0] = data.xs[0]'), ['{}']);
   assert.deepEqual(bindings('{1, 2} = {2, 1, 1}'), ['{}']);
-  assert.deepEqual(bindings('{"a": 1} = {"a": 1, "b": 2}'), []);
-  assert.deepEqual(bindings('[1, 2] = [1, 2, 3]'), []);
+  stageError('{"a": 1} = {"a": 1, "b": 2}', 'rego_type_error', 'match error');
+  stageError('[1, 2] = [1, 2, 3]', 'rego_type_error', 'match error');
 });
 
 test('arrays as patterns', () => {
@@ -50,7 +59,7 @@ test('arrays as patterns', () => {
   assert.deepEqual(bindings('[x, x] = [1, 2]'), []);
   assert.deepEqual(bindings('[x, 2] = [1, 2]'), ['{"x":1}']);
   assert.deepEqual(bindings('[x, 3] = [1, 2]'), []);
-  assert.deepEqual(bindings('[x] = [1, 2]'), []);
+  stageError('[x] = [1, 2]', 'rego_unsafe_var_error', 'var x is unsafe');
   assert.deepEqual(bindings('[x, y] = input.s'), []);
   assert.deepEqual(bindings('[] = []'), ['{}']);
 });
@@ -60,7 +69,7 @@ test('objects as patterns: values bind, keys are looked up', () => {
   assert.deepEqual(bindings('{"p": 1, "q": [x, y]} = input.o'), ['{"x":true,"y":false}']);
   assert.deepEqual(bindings('{"k": x} = input.a[2]'), []);
   assert.deepEqual(bindings('{"k": x, "zzz": y} = input.a[2]'), []);
-  assert.deepEqual(bindings('{input.s: v} = {"x": 7}'), ['{"v":7}']);
+  stageError('{input.s: v} = {"x": 7}', 'rego_unsafe_var_error', 'var v is unsafe');
   assert.deepEqual(bindings('{"a": x, "b": 2} = {"b": y, "a": 1}'), ['{"x":1,"y":2}']);
 });
 
@@ -69,7 +78,7 @@ test('variables on both sides, and a variable bound to a variable', () => {
   assert.deepEqual(bindings('[x, y] = [y, 1]'), ['{"x":1,"y":1}']);
   assert.deepEqual(bindings('[x, y, z] = [y, z, 3]'), ['{"x":3,"y":3,"z":3}']);
   assert.deepEqual(bindings('[x, [y]] = [[y], [2]]'), ['{"x":[2],"y":2}']);
-  assert.deepEqual(bindings('[x, [y]] = [[y], 2]'), []);
+  stageError('[x, [y]] = [[y], 2]', 'rego_unsafe_var_error', 'var x is unsafe');
   assert.deepEqual(bindings('{"a": x, "b": y} = {"a": y, "b": "v"}'), ['{"x":"v","y":"v"}']);
 });
 
@@ -102,7 +111,7 @@ test('`:=` destructures the same patterns', () => {
   assert.equal(run('[x, y] := [1, 2]'), '[{"bindings":{"x":1,"y":2},"expressions":[{"text":"[x, y] := [1, 2]","value":true}]}]');
   assert.deepEqual(bindings('[x, [y, _], {"k": z, "n": _}] := input.a'), ['{"x":1,"y":2,"z":"v"}']);
   assert.deepEqual(bindings('{"p": a, "q": [b, c]} := input.o'), ['{"a":1,"b":true,"c":false}']);
-  assert.deepEqual(bindings('[x, y] := [1]'), []);
+  stageError('[x, y] := [1]', 'rego_unsafe_var_error', 'var x is unsafe');
   assert.deepEqual(bindings('[input, x] := [1, 2]; input'), ['{"input":1,"x":2}']);
   assert.deepEqual(bindings('[x, y] := input.s'), []);
 });

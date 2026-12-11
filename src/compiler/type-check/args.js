@@ -11,7 +11,7 @@ import { journalMark, rollback, unify } from './unify.js';
 import { keyOf } from '../../core/value.js';
 
 export function checkCallArgs(call, declArgs, result, name, env, cx) {
-  const hasOut = call.args.length === declArgs.length + 1;
+  const hasOut = call._stmt === true && call.args.length === declArgs.length + 1;
   const inputs = hasOut ? call.args.slice(0, declArgs.length) : call.args;
   let ok = inputs.length <= declArgs.length;
   inputs.forEach((arg, i) => {
@@ -168,11 +168,21 @@ export function builtinType(call, name, env, cx) {
   if (name === 'assign') return assignType(call, env, cx);
   if (name === 'internal.member_2' || name === 'internal.member_3') return memberType(call, name, env, cx);
   if (name === 'equal') {
+    // A statement equal in the modules unifies with binding and match-errors on
+    // disjoint types; a nested equal, and every equal in the query, only checks.
+    const binding = call._stmt === true && !cx.inQuery && !cx.checkOnly;
     const mark = journalMark();
-    const ok = call.args.length === 2 && unify(cx.typeOf(call.args[0], env, cx), cx.typeOf(call.args[1], env, cx));
-    rollback(mark);
-    // In the query an equal of disjoint types is simply false, never a match error.
-    if (call.args.length === 2 && !ok && !cx.inQuery) cx.record(call, 'match error');
+    const ok = call.args.length >= 2 && unify(cx.typeOf(call.args[0], env, cx), cx.typeOf(call.args[1], env, cx));
+    if (!binding) rollback(mark);
+    if (call.args.length >= 2 && !ok && binding) cx.record(call, 'match error');
+    if (call.args.length === 3) {
+      const outMark = journalMark();
+      if (!unify(cx.typeOf(call.args[2], env, cx), BOOLEAN)) {
+        rollback(outMark);
+        cx.record(call, 'equal: invalid argument(s)');
+        return ANY;
+      }
+    }
     return BOOLEAN;
   }
   const entry = catalogueEntry(name);
@@ -182,6 +192,10 @@ export function builtinType(call, name, env, cx) {
 }
 
 function eqType(call, env, cx) {
+  if (call.args.length > 2) {
+    cx.record(call, 'eq: too many arguments');
+    return BOOLEAN;
+  }
   if (call.args.length !== 2) return BOOLEAN;
   const left = cx.typeOf(call.args[0], env, cx);
   const right = cx.typeOf(call.args[1], env, cx);
@@ -230,6 +244,7 @@ function placeholderLeniency(t) {
 function memberType(call, name, env, cx) {
   const arity = name === 'internal.member_3' ? 3 : 2;
   if (call.args.length !== arity && call.args.length !== arity + 1) return BOOLEAN;
+  if (call.args.length === arity + 1 && call._stmt !== true) return BOOLEAN;
   const xs = cx.typeOf(call.args[arity - 1], env, cx);
   const mark = journalMark();
   const elemT = cx.typeOf(call.args[arity - 2], env, cx);

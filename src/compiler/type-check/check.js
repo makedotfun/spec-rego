@@ -11,8 +11,8 @@ import { tvarOf, typeOf } from './infer.js';
 import { groundValue } from './types.js';
 import { patternVars, reorderBody } from './reorder.js';
 import { ANY, BOOLEAN, STRING, unionOf } from './types.js';
-import { journalMark, rollback, unify } from './unify.js';
-import { elemType, instantiate, keyType } from './decl.js';
+import { commitJournal, journalMark, rollback, unify } from './unify.js';
+import { instantiate } from './decl.js';
 import { localIndices, someInDomainTypes, someInSuffix } from './check-helpers.js';
 
 function segKey(v) {
@@ -28,7 +28,7 @@ function nodeAt(tree, path) {
 }
 
 import { assignSeq, sortedModules } from './seq.js';
-function makeContext(program) {
+export function makeContext(program) {
   const cx = {
     tree: program.tree,
     ordered: sortedModules(program),
@@ -43,6 +43,10 @@ function makeContext(program) {
       return typeOf(term, env, cx);
     },
     record(node, message) {
+      // Inside an every body OPA's checker runs check-only: unification failures (match
+      // errors, invalid arguments) are not reported, while undefined refs and functions
+      // used as references still are.
+      if (cx.checkOnly && (message === 'match error' || message.endsWith(': invalid argument(s)'))) return;
       cx.errors.push({ seq: node?._seq ?? 0, idx: cx.appendSeq++, code: CODES.type, message });
     },
     outerNames(env) {
@@ -78,6 +82,9 @@ function checkLiteral(lit, env, produced, cx) {
   for (const m of lit.with ?? []) typeOf(m.value, env, cx);
   switch (lit.kind) {
     case 'Expr':
+      // A call that is the expression itself may carry an output argument; a nested
+      // call may not, and a statement equal binds where a nested one only checks.
+      if (lit.term.kind === 'Call') lit.term._stmt = true;
       typeOf(lit.term, env, cx);
       break;
     case 'Some':
@@ -100,17 +107,18 @@ function checkLiteral(lit, env, produced, cx) {
       break;
     }
     case 'Every': {
-      const dom = typeOf(lit.domain, env, cx);
+      typeOf(lit.domain, env, cx);
+      // OPA checks an every body check-only, its key and value variables any-typed: no
+      // unification inside it binds or fails, and the domain's own type is unchecked.
       const child = new Map(env);
-      const mark = journalMark();
-      let ok = unify(typeOf(lit.value, child, cx), elemType(dom));
-      if (ok && lit.key) ok = unify(typeOf(lit.key, child, cx), keyType(dom));
-      if (!ok) {
-        rollback(mark);
-        cx.record(lit, 'match error');
-      }
+      for (const v of [...patternVars(lit.value), ...(lit.key ? patternVars(lit.key) : [])]) child.set(v, ANY);
       const innerProduced = [...produced, ...patternVars(lit.value), ...(lit.key ? patternVars(lit.key) : [])];
+      const mark = journalMark();
+      const wasCheckOnly = cx.checkOnly;
+      cx.checkOnly = true;
       checkBody(lit.body, child, innerProduced, cx);
+      cx.checkOnly = wasCheckOnly;
+      rollback(mark);
       break;
     }
     case 'And':
@@ -130,7 +138,7 @@ function checkLiteral(lit, env, produced, cx) {
   }
 }
 
-function checkBody(body, env, produced, cx) {
+export function checkBody(body, env, produced, cx) {
   for (const lit of reorderBody(body, produced, cx)) {
     if (lit.negated) {
       const mark = journalMark();
@@ -150,10 +158,17 @@ function groundPrefixLen(ref) {
 
 // One rule checked: its argument pattern types, then its body in safety order, then its
 // head. Answers {argTypes, keyT, valT, segTypes} for the rule set's type.
-function checkRule(rule, cx) {
+export function checkRule(rule, cx) {
   if (cx.ruleResults.has(rule)) return cx.ruleResults.get(rule);
   if (cx.busy.has(rule)) return null;
   cx.busy.add(rule);
+  // A rule reached through a ref inside an every body (or any check-only scope) is still
+  // checked in full: its errors count and its type bindings stand. Without this, the
+  // enclosing scope would suppress its errors, cache the silenced result, and roll back
+  // its type bindings.
+  const wasCheckOnly = cx.checkOnly;
+  cx.checkOnly = false;
+  const jmark = journalMark();
   const env = new Map();
   const argTypes = (rule.args ?? []).map((a) => typeOf(a, env, cx));
   const produced = (rule.args ?? []).flatMap((a) => patternVars(a));
@@ -163,6 +178,8 @@ function checkRule(rule, cx) {
   const valT = rule.value ? typeOf(rule.value, env, cx) : BOOLEAN;
   const result = { argTypes, keyT, valT, segTypes };
   cx.ruleResults.set(rule, result);
+  commitJournal(jmark);
+  cx.checkOnly = wasCheckOnly;
   cx.busy.delete(rule);
   return result;
 }
@@ -193,7 +210,10 @@ function ruleSetType(node, cx) {
   } else if (rs.kind === 'ref') {
     type = unionOf(results.map((r) => (r === null ? ANY : refRuleType(r, node))));
   } else if (rs.kind === 'function') {
-    type = ANY;
+    // A function is not a value: an extent object holding one directly (`data.test`
+    // with a function `f`) does not unify with a collection type, so `count(data.test)`
+    // is an invalid argument while `count(data)` still answers.
+    type = { t: 'function' };
   } else {
     type = unionOf(results.map((r) => r?.valT ?? ANY));
   }
@@ -252,40 +272,3 @@ function extentType(node, cx) {
   };
 }
 
-function sortedErrors(errors) {
-  const seen = new Set();
-  const out = [];
-  for (const e of [...errors].sort((a, b) => a.seq - b.seq || a.idx - b.idx)) {
-    const key = `${e.seq}:${e.message}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push({ code: e.code, message: e.message });
-    }
-  }
-  return out;
-}
-
-/**
- * The type errors of `program` in OPA's order: the rules' errors by source position, or,
- * when the rules are clean, the query's in the order found. `part` is 'rules', 'query' or
- * 'all' (the default).
- */
-export function checkTypesProgram(program, part = 'all') {
-  const cx = makeContext(program);
-  if (part !== 'query') {
-    for (const mod of cx.ordered) for (const rule of mod.rules) checkRule(rule, cx);
-    if (cx.errors.length > 0 || part === 'rules') return sortedErrors(cx.errors);
-  }
-  cx.inQuery = true;
-  checkBody(program.query, new Map(), [], cx);
-  const seen = new Set();
-  const out = [];
-  for (const e of cx.errors) {
-    const key = `${e.seq}:${e.message}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push({ code: e.code, message: e.message });
-    }
-  }
-  return out;
-}

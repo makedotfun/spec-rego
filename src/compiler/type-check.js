@@ -19,34 +19,54 @@
 import { onStageError } from '../core/compile.js';
 import { CODES, compileErrors } from '../core/errors.js';
 import { defineStage } from '../core/registry.js';
-import { checkTypesProgram } from './type-check/check.js';
+import { checkTypesProgram, checkTypesProgramSeq } from './type-check/check-program.js';
 import { sortedModules } from './type-check/seq.js';
-import { checkFunctionsProgram } from './type-check/functions.js';
-import { unsafeModuleVars, unsafeQueryVars } from './type-check/safety.js';
-import { argCallErrors, negatedAssignErrors, referencedAboveErrors } from './type-check/declarations.js';
+import { checkFunctionsProgram, checkFunctionsProgramSeq } from './type-check/functions.js';
+import { unsafeModuleVarsSeq, unsafeQueryVars } from './type-check/safety.js';
+import {
+  argCallErrorsSeq, declarationErrors, declarationErrorsSeq, negatedAssignErrors,
+  negatedAssignErrorsSeq,
+} from './type-check/declarations.js';
+import { unusedVarErrors, unusedVarErrorsPositioned } from './type-check/unused.js';
+
+// OPA reports the unused declarations merged by source position into whichever stage's
+// errors stand: the stages gate each other, but the unused declarations are always
+// reported, in position order among them.
+function withUnused(program, stageErrorsSeq) {
+  const unused = unusedVarErrorsPositioned(program, 'rules');
+  if (unused.length === 0) return stageErrorsSeq.map(({ code, message }) => ({ code, message }));
+  const tagged = [
+    ...stageErrorsSeq.map((e, i) => ({ ...e, tie: i })),
+    ...unused.map((e, i) => ({ ...e, tie: stageErrorsSeq.length + i })),
+  ];
+  return tagged
+    .sort((a, b) => a.seq - b.seq || a.tie - b.tie)
+    .map(({ code, message }) => ({ code, message }));
+}
+
+function throwStageErrors(program, stageErrorsSeq) {
+  if (stageErrorsSeq.length === 0) return;
+  throw compileErrors(withUnused(program, stageErrorsSeq));
+}
 
 /** checkFunctions(program): the `functions` stage: every call of an undefined function reported. */
 export function checkFunctions(program) {
-  const callErrors = argCallErrors(program);
-  if (callErrors.length > 0) throw compileErrors(callErrors);
-  const aboveErrors = referencedAboveErrors(program);
-  if (aboveErrors.length > 0) throw compileErrors(aboveErrors);
-  const assignErrors = negatedAssignErrors(program, 'rules');
-  if (assignErrors.length > 0) throw compileErrors(assignErrors);
-  const errors = checkFunctionsProgram(program, 'rules');
-  if (errors.length > 0) throw compileErrors(errors);
+  throwStageErrors(program, argCallErrorsSeq(program));
+  throwStageErrors(program, declarationErrorsSeq(program));
+  throwStageErrors(program, negatedAssignErrorsSeq(program, 'rules'));
+  throwStageErrors(program, checkFunctionsProgramSeq(program, 'rules'));
 }
 
 /** checkSafety(program): the `safety` stage: the modules' unsafe variables reported. */
 export function checkSafety(program) {
-  const errors = unsafeModuleVars(program, sortedModules(program));
-  if (errors.length > 0) throw compileErrors(errors);
+  throwStageErrors(program, unsafeModuleVarsSeq(program, sortedModules(program)));
 }
 
 /** checkTypes(program): the `types` stage: every body type-checked. */
 export function checkTypes(program) {
-  const ruleErrors = checkTypesProgram(program, 'rules');
-  if (ruleErrors.length > 0) throw compileErrors(ruleErrors);
+  throwStageErrors(program, checkTypesProgramSeq(program));
+  throwIfErrors(unusedVarErrors(program, 'rules'));
+  throwIfErrors(unusedVarErrors(program, 'query'));
   const assignErrors = negatedAssignErrors(program, 'query');
   if (assignErrors.length > 0) throw compileErrors(assignErrors);
   const functionErrors = checkFunctionsProgram(program, 'query');
@@ -72,6 +92,8 @@ function isDeclarationsRefusal(error) {
 }
 
 function reviewQuery(program) {
+  throwIfErrors(unusedVarErrors(program, 'query'));
+  throwIfErrors(declarationErrors(program, 'query'));
   throwIfErrors(negatedAssignErrors(program, 'query'));
   throwIfErrors(checkFunctionsProgram(program, 'query'));
   throwIfErrors(unsafeQueryVars(program));
@@ -83,14 +105,20 @@ function reviewModulesError(error, program) {
   // An assign inside a negated expression is OPA's refusal before conflicts, functions,
   // safety and types; the declarations stage's refusals still precede it.
   if (!isDeclarationsRefusal(error)) {
-    throwIfErrors(argCallErrors(program));
-    throwIfErrors(referencedAboveErrors(program));
-    throwIfErrors(negatedAssignErrors(program, 'rules'));
+    throwStageErrors(program, argCallErrorsSeq(program));
+    throwStageErrors(program, declarationErrorsSeq(program, 'rules'));
+    throwStageErrors(program, negatedAssignErrorsSeq(program, 'rules'));
+  } else if (typeof error.message === 'string' && error.message.startsWith('variables must not shadow')) {
+    // The modules stage raises shadowing ahead of its other locals errors; OPA
+    // reports the locals stage's errors in source order, so an earlier cannot-assign
+    // or referenced-above refusal stands first.
+    throwStageErrors(program, declarationErrorsSeq(program, 'rules'));
   }
-  if (code !== CODES.type && code !== CODES.unsafeVar && code !== CODES.recursion) return false;
+  const isUnused = typeof error.message === 'string' && error.message.startsWith('declared var');
+  if (!isUnused && code !== CODES.type && code !== CODES.unsafeVar && code !== CODES.recursion) return false;
   if (typeof error.message === 'string' && error.message.startsWith('conflicting rules')) return false;
-  throwIfErrors(checkFunctionsProgram(program, 'rules'));
-  throwIfErrors(unsafeModuleVars(program, sortedModules(program)));
+  throwStageErrors(program, checkFunctionsProgramSeq(program, 'rules'));
+  throwStageErrors(program, unsafeModuleVarsSeq(program, sortedModules(program)));
   if (code === CODES.recursion) {
     // A may-be recursion through a variable segment stands only if the segment's type
     // could reach the rule; where the types refuse the ref, OPA reports that instead.
@@ -99,12 +127,36 @@ function reviewModulesError(error, program) {
     }
     return false;
   }
-  throwIfErrors(checkTypesProgram(program, 'rules'));
+  throwStageErrors(program, checkTypesProgramSeq(program));
+  throwIfErrors(unusedVarErrors(program, 'rules'));
   reviewQuery(program);
   return true;
 }
 
+function reviewLocalsError(error, program) {
+  const message = typeof error?.message === 'string' ? error.message : '';
+  if (message.startsWith('declared var')) {
+    // The locals stage reports an unused declaration before the functions, safety and
+    // types stages run; OPA merges it by source position into the first failing
+    // stage's errors.
+    throwStageErrors(program, checkFunctionsProgramSeq(program, 'rules'));
+    throwStageErrors(program, unsafeModuleVarsSeq(program, sortedModules(program)));
+    throwStageErrors(program, checkTypesProgramSeq(program));
+    throwIfErrors(unusedVarErrors(program, 'rules'));
+    reviewQuery(program);
+    return true;
+  }
+  if (message.startsWith('cannot assign to') || message.startsWith('variables must not shadow')) {
+    // The locals stage's own refusals stand in source order with the referenced-above
+    // refusals it does not make.
+    throwStageErrors(program, declarationErrorsSeq(program));
+  }
+  return false;
+}
+
 onStageError((name, error, program) => {
-  if (name !== 'modules' || program.tree === null) return false;
-  return reviewModulesError(error, program);
+  if (program.tree === null) return false;
+  if (name === 'modules') return reviewModulesError(error, program);
+  if (name === 'locals') return reviewLocalsError(error, program);
+  return false;
 });

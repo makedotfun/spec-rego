@@ -8,6 +8,7 @@
 import { ANY, deref, unionOf } from './types.js';
 import { elemType, keyType } from './decl.js';
 import { refText, termText } from './text.js';
+import { hoistBody, hoistRule } from './hoist.js';
 
 function firstPatternVarNode(term) {
   if (!term || typeof term !== 'object') return null;
@@ -43,31 +44,40 @@ export function someInDomainTypes(lit, dom, suffix, domainFailed, cx) {
   const members = base.t === 'union' ? base.of : [base];
   const iterable = members.filter((m) => ['array', 'set', 'object', 'any', 'var'].includes(deref(m).t));
   if (iterable.length === 0) {
-    if (!domainFailed) cx.record(lit.domain, `undefined ref: ${domainText(lit.domain)}${suffix}`);
+    if (!domainFailed) cx.record(lit.domain, `undefined ref: ${domainText(lit.domain, cx)}${suffix}`);
     return { elem: ANY, keyT: ANY };
   }
   return { elem: unionOf(iterable.map(elemType)), keyT: unionOf(iterable.map(keyType)) };
 }
 
-function domainText(term) {
-  return term.kind === 'Ref' ? refText(term) : termText(term);
+function domainText(term, cx) {
+  return term.kind === 'Ref' ? refText(term, cx) : termText(term, cx);
 }
 
-// OPA's local-variable numbering: every local variable renamed in order of first
-// appearance within its scope (a rule, an else, a comprehension, an every body), the
-// modules' scopes in file order with one counter, the query's apart. The index is
-// recorded per variable node, as one name in two scopes is two locals.
+// OPA's local-variable numbering: the declared locals (assign targets, `some` and
+// `some … in` and `every` variables, rule arguments) numbered in order of first
+// declaration within their scope (a rule, an else, a comprehension, an every body),
+// the modules' scopes in file order with one counter, the query's apart; eq-bound
+// variables are not locals and take no number. After them, the calls OPA hoists out
+// of composite ref heads and the locals its some-in/every and ref rewrites allocate
+// continue the same counter. The index is recorded per variable or call node, as one
+// name in two scopes is two locals.
 export function localIndices(program, ordered) {
-  const moduleState = { counter: 0, index: new Map() };
+  const moduleState = { counter: 0, index: new Map(), callIndex: new Map() };
   for (const mod of ordered) for (const rule of mod.rules) ruleVars(rule, moduleState);
-  const queryState = { counter: 0, index: new Map() };
+  const queryState = { counter: 0, index: new Map(), callIndex: new Map() };
   bodyVars(program.query, new Map(), queryState);
-  return { localIndex: moduleState.index, queryLocalIndex: queryState.index };
+  for (const mod of ordered) for (const rule of mod.rules) hoistRule(rule, moduleState);
+  hoistBody(program.query, queryState);
+  return {
+    localIndex: moduleState.index, queryLocalIndex: queryState.index,
+    callIndex: moduleState.callIndex, queryCallIndex: queryState.callIndex,
+  };
 }
 
 function ruleVars(rule, state) {
   const scope = new Map();
-  for (const a of rule.args ?? []) termVars(a, scope, state);
+  for (const a of rule.args ?? []) declarePattern(a, scope, state, true);
   for (const s of rule.ref.path) termVars(s, scope, state);
   if (rule.key) termVars(rule.key, scope, state);
   if (rule.value) termVars(rule.value, scope, state);
@@ -80,8 +90,8 @@ function bodyVars(body, scope, state) {
     if (lit.kind === 'Expr') termVars(lit.term, scope, state);
     else if (lit.kind === 'Some') for (const v of lit.vars) varIndex(v, scope, state);
     else if (lit.kind === 'SomeIn' || lit.kind === 'Every') {
-      if (lit.key) termVars(lit.key, scope, state);
-      termVars(lit.value, scope, state);
+      if (lit.key) declarePattern(lit.key, scope, state, true);
+      declarePattern(lit.value, scope, state, true);
       termVars(lit.domain, scope, state);
       if (lit.kind === 'Every') bodyVars(lit.body, new Map(scope), state);
     } else if (lit.kind === 'And' || lit.kind === 'Or') {
@@ -98,16 +108,36 @@ function varIndex(node, scope, state) {
   state.index.set(node, scope.get(node.name));
 }
 
+// The variables a pattern declares: an assign target's values (never its keys), a
+// some-in/every/argument pattern's variables throughout.
+function declarePattern(term, scope, state, keysToo) {
+  if (!term || typeof term !== 'object') return;
+  if (term.kind === 'Var') varIndex(term, scope, state);
+  else if (term.kind === 'ArrayTerm' || term.kind === 'SetTerm') {
+    for (const item of term.items) declarePattern(item, scope, state, keysToo);
+  } else if (term.kind === 'ObjectTerm') {
+    for (const [k, v] of term.entries) {
+      if (keysToo) declarePattern(k, scope, state, keysToo);
+      declarePattern(v, scope, state, keysToo);
+    }
+  } else termVars(term, scope, state);
+}
+
 function comprTermVars(term, scope, state) {
   const inner = new Map(scope);
+  bodyVars(term.body, inner, state);
   if (term.kind === 'ObjectCompr') {
     termVars(term.key, inner, state);
     termVars(term.value, inner, state);
   } else termVars(term.term, inner, state);
-  bodyVars(term.body, inner, state);
 }
 
 function callTermVars(term, scope, state) {
+  if (term.target?.kind === 'builtin' && term.target.name === 'assign' && term.args.length === 2) {
+    declarePattern(term.args[0], scope, state, false);
+    termVars(term.args[1], scope, state);
+    return;
+  }
   if (term.fn.kind === 'Ref') for (const s of term.fn.path) termVars(s, scope, state);
   else termVars(term.fn, scope, state);
   for (const a of term.args) termVars(a, scope, state);
@@ -116,9 +146,6 @@ function callTermVars(term, scope, state) {
 function termVars(term, scope, state) {
   if (!term || typeof term !== 'object') return;
   switch (term.kind) {
-    case 'Var':
-      varIndex(term, scope, state);
-      break;
     case 'Ref':
       termVars(term.head, scope, state);
       for (const s of term.path) termVars(s, scope, state);
@@ -148,3 +175,4 @@ function termVars(term, scope, state) {
       break;
   }
 }
+
