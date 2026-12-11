@@ -12,7 +12,9 @@ export function repeatSizeOf(op, n, subs) {
   if (op === 'capture' || op === 'star' || op === 'plus' || op === 'quest') return subs[0].rsize;
   if (op === 'concat' || op === 'alt') return Math.max(1, ...subs.map((s) => s.rsize));
   if (op === 'repeat') {
-    const count = n.max >= 0 ? n.max : n.min;
+    // An unbounded repeat simplifies to a star or plus of its body (x{2,} to xx+), so its count
+    // for size is the copies Simplify writes: max when bounded, else min but at least one.
+    const count = n.max >= 0 ? n.max : Math.max(n.min, 1);
     return count * subs[0].rsize;
   }
   return 1;

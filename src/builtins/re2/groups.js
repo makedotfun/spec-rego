@@ -7,64 +7,70 @@
 // own negation applies after that (Go folds a group, then negates it); the class negation applies last.
 //
 // Fold orbits are Unicode simple case folding (Go's SimpleFold): the equivalence classes of the simple
-// lowercase/uppercase mappings, built once from the host's case mappings, except the Turkic dotless i
-// (U+0131), whose simple uppercase is I but which simple folding leaves alone.
+// lowercase/uppercase/titlecase mappings. An orbit is walked from the rune itself through those
+// mappings (the host's, single-rune results only), except the Turkic dotless i (U+0131), whose simple
+// uppercase is I but which simple folding leaves alone. Twenty-two orbits hold a member no mapping of
+// another member reaches (the Kelvin sign, the long s, Greek symbol variants, early Cyrillic forms):
+// those orbits are tabled whole below, as Go's own fold tables hold them.
 
 const MAX_RUNE = 0x10ffff;
-let orbits = null;
+const orbitCache = new Map();
 
-function buildOrbits() {
-  const parent = new Map();
-  const find = (x) => {
-    let root = x;
-    while (parent.get(root) !== root) root = parent.get(root);
-    let y = x;
-    while (parent.get(y) !== root) {
-      const next = parent.get(y);
-      parent.set(y, root);
-      y = next;
-    }
-    return root;
-  };
-  const union = (a, b) => {
-    if (!parent.has(a)) parent.set(a, a);
-    if (!parent.has(b)) parent.set(b, b);
-    const ra = find(a);
-    const rb = find(b);
-    if (ra !== rb) parent.set(ra, rb);
-  };
-  const single = (s) => {
-    const cps = [...s];
-    return cps.length === 1 ? cps[0].codePointAt(0) : -1;
-  };
-  for (let cp = 0; cp <= MAX_RUNE; cp++) {
-    if (cp >= 0xd800 && cp <= 0xdfff) continue;
-    const ch = String.fromCodePoint(cp);
-    const lo = single(ch.toLowerCase());
-    if (lo >= 0 && lo !== cp) union(cp, lo);
-    if (cp !== 0x0131) {
-      const up = single(ch.toUpperCase());
-      if (up >= 0 && up !== cp) union(cp, up);
-    }
-  }
-  const byRoot = new Map();
-  for (const cp of parent.keys()) {
-    const root = find(cp);
-    if (!byRoot.has(root)) byRoot.set(root, []);
-    byRoot.get(root).push(cp);
-  }
-  orbits = new Map();
-  for (const members of byRoot.values()) {
-    if (members.length < 2) continue;
-    const frozen = Object.freeze(members);
-    for (const cp of members) orbits.set(cp, frozen);
-  }
+const EXCEPTIONAL_ORBITS = [
+  [0x4b, 0x6b, 0x212a], [0x53, 0x73, 0x17f], [0xc5, 0xe5, 0x212b], [0xdf, 0x1e9e],
+  [0x345, 0x399, 0x3b9, 0x1fbe], [0x392, 0x3b2, 0x3d0], [0x395, 0x3b5, 0x3f5],
+  [0x398, 0x3b8, 0x3d1, 0x3f4], [0x39a, 0x3ba, 0x3f0], [0x3a0, 0x3c0, 0x3d6],
+  [0x3a1, 0x3c1, 0x3f1], [0x3a3, 0x3c2, 0x3c3], [0x3a6, 0x3c6, 0x3d5], [0x3a9, 0x3c9, 0x2126],
+  [0x412, 0x432, 0x1c80], [0x414, 0x434, 0x1c81], [0x41e, 0x43e, 0x1c82], [0x421, 0x441, 0x1c83],
+  [0x422, 0x442, 0x1c84, 0x1c85], [0x42a, 0x44a, 0x1c86], [0x462, 0x463, 0x1c87],
+  [0x1e60, 0x1e61, 0x1e9b],
+];
+for (const orbit of EXCEPTIONAL_ORBITS) {
+  const frozen = Object.freeze(orbit);
+  for (const cp of orbit) orbitCache.set(cp, frozen);
+}
+
+const singleRune = (s) => {
+  const cps = [...s];
+  return cps.length === 1 ? cps[0].codePointAt(0) : -1;
+};
+
+/** The single-rune titlecase of `r` where it differs from its uppercase, else -1. */
+function titleRune(r) {
+  if (r === 0x01c6) return 0x01c5;
+  if (r === 0x01c9) return 0x01c8;
+  if (r === 0x01cc) return 0x01cb;
+  if (r === 0x01f3) return 0x01f2;
+  if (r >= 0x1f80 && r <= 0x1f87) return r + 8;
+  if (r >= 0x1f90 && r <= 0x1f97) return r + 8;
+  if (r >= 0x1fa0 && r <= 0x1fa7) return r + 8;
+  if (r === 0x1fb3) return 0x1fbc;
+  if (r === 0x1fc3) return 0x1fcc;
+  if (r === 0x1ff3) return 0x1ffc;
+  return -1;
 }
 
 /** The fold orbit of rune `cp`: itself and every rune simple folding identifies with it. */
 export function foldOrbit(cp) {
-  if (orbits === null) buildOrbits();
-  return orbits.get(cp) ?? [cp];
+  let orbit = orbitCache.get(cp);
+  if (orbit !== undefined) return orbit;
+  const set = new Set([cp]);
+  const queue = [cp];
+  while (queue.length > 0) {
+    const r = queue.pop();
+    const ch = String.fromCodePoint(r);
+    const candidates = [singleRune(ch.toLowerCase()), titleRune(r)];
+    if (r !== 0x0131) candidates.push(singleRune(ch.toUpperCase()));
+    for (const m of candidates) {
+      if (m >= 0 && !set.has(m)) {
+        set.add(m);
+        queue.push(m);
+      }
+    }
+  }
+  orbit = Object.freeze([...set]);
+  for (const r of set) orbitCache.set(r, orbit);
+  return orbit;
 }
 
 function inRanges(ranges, cp) {

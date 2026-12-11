@@ -4,8 +4,8 @@
 // AST nodes: {op:'empty'} | {op:'lit', runes, fold} | {op:'class', cls} | {op:'assert', kind} |
 // {op:'concat', subs} | {op:'alt', subs} | {op:'capture', index, sub} |
 // {op:'star'|'plus'|'quest', sub, greedy} | {op:'repeat', sub, min, max, greedy, text}.
-// Every node carries `h` and `rsize` (height.js): a height past 1000 is refused after the parse
-// itself succeeds, and a counted repetition whose size passes 1000 after that, in Go's order.
+// Every node carries `h` and `rsize` (height.js): a counted repetition whose size passes 1000 is
+// refused as it is parsed, and a height past 1000 after the parse itself succeeds, in Go's order.
 // Group nesting is parsed with an explicit frame stack, as Go's parser does, so a pattern of ten
 // thousand nested groups parses (or is refused) instead of overflowing.
 
@@ -31,7 +31,6 @@ class Parser {
     this.pos = 0;
     this.numGroups = 0;
     this.groupNames = [null];
-    this.repeatOverflow = null;
   }
 
   rest() {
@@ -58,9 +57,8 @@ class Parser {
     const subs = fields.subs ?? (fields.sub !== undefined ? [fields.sub] : []);
     const size = repeatSizeOf(op, n, subs);
     n.rsize = Math.min(size, MAX_REPEAT + 1);
-    if (op === 'repeat' && size > MAX_REPEAT && this.repeatOverflow === null) {
-      this.repeatOverflow = n.text;
-    }
+    // Go refuses an oversize repetition as it parses it, before any later error in the pattern.
+    if (op === 'repeat' && size > MAX_REPEAT) fail('invalid repeat count', n.text);
     Object.assign(n, heightInfo(op, n, subs));
     return n;
   }
@@ -142,7 +140,6 @@ class Parser {
     if (frames.length > 1) fail('missing closing )', this.pattern);
     const ast = this.finishFrame(frames[0]);
     if (ast.h > MAX_HEIGHT) fail('expression nests too deeply', this.pattern);
-    if (this.repeatOverflow !== null) fail('invalid repeat count', this.repeatOverflow);
     return { ast, numGroups: this.numGroups, groupNames: this.groupNames };
   }
 
@@ -185,6 +182,8 @@ class Parser {
       }
     }
     if (this.pattern[i] !== '}') return null;
+    // A count with a leading zero is no repeat at all in Go: the '{' stays a literal.
+    if ((minText.length > 1 && minText[0] === '0') || (maxText.length > 1 && maxText[0] === '0')) return null;
     const text = this.pattern.slice(start, i + 1);
     this.pos = i + 1;
     const min = Number(minText);
