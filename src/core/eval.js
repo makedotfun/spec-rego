@@ -15,7 +15,8 @@
 import { InternalError } from './errors.js';
 import { num } from './number.js';
 import { matchOf, nodeOf } from './registry.js';
-import { arrayOf, equal, isArray, isObject, isSet, objectOf, setOf } from './value.js';
+import { compareTerms } from './term-order.js';
+import { arrayOf, equal, isArray, isObject, isSet, keyOf, objectOf, setOf } from './value.js';
 
 function evaluatorOf(kind) {
   const run = nodeOf(kind);
@@ -48,12 +49,21 @@ function* evalEntries(entries, env, index, acc) {
 
 function* evalCollection(term, env) {
   if (term.kind === 'ObjectTerm') {
-    for (const [pairs, e] of evalEntries(term.entries, env, 0, [])) yield [objectOf(pairs), e];
-  } else if (term.kind === 'SetTerm') {
-    for (const [vals, e] of evalItems(term.items, env, 0, [])) {
-      if (vals.some((v) => isArray(v) || isObject(v) || isSet(v))) continue;
-      yield [setOf(vals), e];
+    // Term order of the keys (DESIGN.md "Where OPA decides"): the first key's spelling stands with the last value,
+    // so equal keys merge here — objectOf alone would keep the later pair whole.
+    const entries = [...term.entries].sort((x, y) => compareTerms(x[0], y[0]));
+    for (const [pairs, e] of evalEntries(entries, env, 0, [])) {
+      const merged = new Map();
+      for (const [k, v] of pairs) {
+        const pair = merged.get(keyOf(k));
+        if (pair === undefined) merged.set(keyOf(k), [k, v]);
+        else pair[1] = v;
+      }
+      yield [objectOf([...merged.values()]), e];
     }
+  } else if (term.kind === 'SetTerm') {
+    const items = [...term.items].sort(compareTerms);
+    for (const [vals, e] of evalItems(items, env, 0, [])) yield [setOf(vals), e];
   } else {
     for (const [vals, e] of evalItems(term.items, env, 0, [])) yield [arrayOf(vals), e];
   }
