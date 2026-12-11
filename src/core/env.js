@@ -10,22 +10,40 @@ import { ruleOf } from './registry.js';
 class RuleCache {
   #ctx;
   #store = new Map();
+  #triedDefault = new Set();
 
   constructor(ctx) {
     this.#ctx = ctx;
   }
 
   has(rs) {
-    if (this.#store.has(rs)) return true;
+    if (this.#store.has(rs)) return this.#answerDefault(rs);
     if (rs !== null && typeof rs === 'object' && (rs.kind === 'set' || rs.kind === 'complete')) {
       const entry = ruleOf(rs.kind);
       if (entry !== null && typeof entry === 'object' && typeof entry.value === 'function') {
         const val = entry.value(rs, this.#ctx);
         this.#store.set(rs, val);
-        return true;
+        return this.#answerDefault(rs);
       }
     }
     return false;
+  }
+
+  // A complete rule set whose definitions answer nothing may still answer through its default
+  // (L008-default): the default entry's value is the rule set's value then. A nested read can compute the rule set
+  // directly, past this cache, and store undefined before the default is asked — so a stored undefined is asked
+  // again here, once, and the attempt is remembered so a default that answers undefined is not re-run on every read.
+  #answerDefault(rs) {
+    if (rs === null || typeof rs !== 'object' || rs.kind !== 'complete') return true;
+    if (rs.default === null || rs.default === undefined) return true;
+    if (this.#store.get(rs) !== undefined) return true;
+    if (this.#triedDefault.has(rs)) return true;
+    const entry = ruleOf('default');
+    if (entry === null || typeof entry !== 'object' || typeof entry.value !== 'function') return true;
+    const val = entry.value(rs, this.#ctx);
+    this.#triedDefault.add(rs);
+    this.#store.set(rs, val);
+    return true;
   }
 
   get(rs) {
