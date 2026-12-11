@@ -5,6 +5,7 @@
 // backtracking evaluator can keep every Env it was handed.
 
 import { InternalError } from './errors.js';
+import { landedRule } from './landed.js';
 import { ruleOf } from './registry.js';
 
 class RuleCache {
@@ -18,6 +19,14 @@ class RuleCache {
   has(rs) {
     if (this.#store.has(rs)) return true;
     if (rs !== null && typeof rs === 'object' && (rs.kind === 'set' || rs.kind === 'complete')) {
+      // A complete set with an else chain is computed through the chain (L017-else): the complete
+      // evaluator answers a chain's first branch alone, which is its reduced reading until else lands.
+      const completeElse = rs.kind === 'complete' ? landedRule('else', 'complete') : undefined;
+      if (completeElse !== undefined && rs.rules.some((rule) => rule.else !== null)) {
+        const val = completeElse(rs, this.#ctx, Env.of(this.#ctx));
+        this.#store.set(rs, val);
+        return true;
+      }
       const entry = ruleOf(rs.kind);
       if (entry !== null && typeof entry === 'object' && typeof entry.value === 'function') {
         const val = entry.value(rs, this.#ctx);
