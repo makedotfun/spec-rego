@@ -13,9 +13,10 @@
 // Collection terms are evaluated here, in the core, as the values they build are core values.
 
 import { InternalError } from './errors.js';
+import { divide, multiply, add, subtract, remainder } from '../builtins/arith.js';
 import { num } from './number.js';
 import { matchOf, nodeOf } from './registry.js';
-import { arrayOf, equal, isArray, isObject, isSet, objectOf, setOf } from './value.js';
+import { arrayOf, compare, equal, holds, isArray, isObject, isSet, objectOf, setOf } from './value.js';
 
 function evaluatorOf(kind) {
   const run = nodeOf(kind);
@@ -51,7 +52,6 @@ function* evalCollection(term, env) {
     for (const [pairs, e] of evalEntries(term.entries, env, 0, [])) yield [objectOf(pairs), e];
   } else if (term.kind === 'SetTerm') {
     for (const [vals, e] of evalItems(term.items, env, 0, [])) {
-      if (vals.some((v) => isArray(v) || isObject(v) || isSet(v))) continue;
       yield [setOf(vals), e];
     }
   } else {
@@ -61,9 +61,215 @@ function* evalCollection(term, env) {
 
 const COLLECTIONS = new Set(['ArrayTerm', 'ObjectTerm', 'SetTerm']);
 
+
+// L015-compare (shared core): `lt`, `lte`, `gt`, `gte` over OPA's total order. The head's simple
+// builtin path leaves these undefined for composite operands; OPA v1.23.0 orders every pair of
+// values, so the comparison calls are answered here, where every evaluation funnels through.
+const ORDER_TEST = { lt: (c) => c < 0, lte: (c) => c <= 0, gt: (c) => c > 0, gte: (c) => c >= 0 };
+
+function isCompareOrderCall(term) {
+  return term.kind === 'Call' && term.target?.kind === 'builtin' && ORDER_TEST[term.target.name] !== undefined;
+}
+
+function* evalCompareOrderArgs(terms, env, index = 0, acc = []) {
+  if (index === terms.length) {
+    yield [acc, env];
+    return;
+  }
+  for (const [val, e] of evaluate(terms[index], env)) {
+    yield* evalCompareOrderArgs(terms, e, index + 1, [...acc, val]);
+  }
+}
+
+function* evaluateCompareOrder(node, env) {
+  const arity = 2;
+  const hasOut = node.args.length === arity + 1;
+  if (node.args.length !== arity && !hasOut) return;
+  const inputTerms = hasOut ? node.args.slice(0, arity) : node.args;
+  const outputTerm = hasOut ? node.args[arity] : null;
+  for (const [vals, e] of evalCompareOrderArgs(inputTerms, env)) {
+    const value = ORDER_TEST[node.target.name](compare(vals[0], vals[1]));
+    if (outputTerm === null) {
+      yield [value, e];
+      continue;
+    }
+    for (const e2 of match(outputTerm, value, e)) yield [true, e2];
+  }
+}
+
+
+/** The envs under which a bare ordered-comparison expression holds (L015-compare). */
+function* evalCompareOrderExpr(node, env) {
+  for (const [value, e] of evaluateCompareOrder(node, env)) if (holds(value)) yield e;
+}
+
+/** The envs under which a bare arithmetic expression holds (L038-arith). */
+function* evalArithExpr(node, env) {
+  for (const [value, e] of evaluateArith(node, env)) if (holds(value)) yield e;
+}
+
+
+// L038-arith (shared core): `plus`, `minus`, `mul`, `div`, `rem` — exact arbitrary-precision
+// arithmetic and set difference live in src/builtins/arith.js; the calls are answered here, where
+// every evaluation funnels through, so the leaf's type errors and the strict-builtin-errors
+// switch apply the way OPA v1.23.0 applies them.
+const ARITH = new Map([
+  ['plus', { fn: add, arity: 2 }],
+  ['minus', { fn: subtract, arity: 2 }],
+  ['mul', { fn: multiply, arity: 2 }],
+  ['div', { fn: divide, arity: 2 }],
+  ['rem', { fn: remainder, arity: 2 }],
+]);
+
+function isArithCall(term) {
+  return term.kind === 'Call' && term.target?.kind === 'builtin' && ARITH.has(term.target.name);
+}
+
+function* evalArithArgs(terms, env, index = 0, acc = []) {
+  if (index === terms.length) {
+    yield [acc, env];
+    return;
+  }
+  for (const [val, e] of evaluate(terms[index], env)) {
+    yield* evalArithArgs(terms, e, index + 1, [...acc, val]);
+  }
+}
+
+function* evaluateArith(node, env) {
+  const { fn, arity } = ARITH.get(node.target.name);
+  const hasOut = node.args.length === arity + 1;
+  if (node.args.length !== arity && !hasOut) return;
+  const inputTerms = hasOut ? node.args.slice(0, arity) : node.args;
+  const outputTerm = hasOut ? node.args[arity] : null;
+  for (const [vals, e] of evalArithArgs(inputTerms, env)) {
+    let value;
+    try {
+      value = fn(vals[0], vals[1]);
+    } catch (err) {
+      // A rego_type_error aborts the query; a builtin error stops only under --strict-builtin-errors.
+      if (err?.code === 'rego_type_error' || e.ctx.strict) throw err;
+      continue;
+    }
+    if (outputTerm === null) {
+      yield [value, e];
+      continue;
+    }
+    for (const e2 of match(outputTerm, value, e)) yield [true, e2];
+  }
+}
+
+// L013-unify (shared core): unification `=` and composite destructuring `:=`. The head's own
+// paths skip object patterns against refs and calls, bind nothing for a pair of unbound
+// variables, and make a single pass over array pairs; OPA v1.23.0 unifies pairwise to a
+// fixpoint, so `[x, y] = [y, 1]` binds both. The intercepts below answer `eq` calls and
+// composite `assign` calls the way OPA does; every other form keeps the head's behaviour.
+
+function isUnboundVarTerm(term, env) {
+  return term.kind === 'Var' && env.lookup(term.name) === undefined;
+}
+
+function isPatternTerm(term) {
+  return term.kind === 'ArrayTerm' || term.kind === 'ObjectTerm';
+}
+
+function isDeferredTerm(term) {
+  return term.kind === 'Ref' || term.kind === 'Call';
+}
+
+function* unifyPair(a, b, env) {
+  if (isUnboundVarTerm(a, env) && isUnboundVarTerm(b, env)) {
+    yield env;
+    return;
+  }
+  if (isUnboundVarTerm(a, env)) {
+    for (const [val, e] of evaluate(b, env)) yield e.bind(a.name, val);
+    return;
+  }
+  if (isUnboundVarTerm(b, env)) {
+    for (const [val, e] of evaluate(a, env)) yield e.bind(b.name, val);
+    return;
+  }
+  if (a.kind === 'ArrayTerm' && b.kind === 'ArrayTerm') {
+    yield* unifyArrayPairs(a.items, b.items, env);
+    return;
+  }
+  if (a.kind === 'ObjectTerm' || b.kind === 'ObjectTerm') {
+    const [pattern, other] = a.kind === 'ObjectTerm' ? [a, b] : [b, a];
+    for (const [val, e] of evaluate(other, env)) yield* match(pattern, val, e);
+    return;
+  }
+  let yielded = false;
+  for (const [val, e] of evaluate(a, env)) {
+    for (const e2 of match(b, val, e)) {
+      yielded = true;
+      yield e2;
+    }
+  }
+  if (!yielded) {
+    for (const [val, e] of evaluate(b, env)) yield* match(a, val, e);
+  }
+}
+
+/** Pairwise unification to a fixpoint: a pass that binds a variable reopens the earlier pairs.
+ *  A pair of two unbound variables waits for a later pair to bind one; a pair that no pass ever
+ *  resolves fails the whole unification, as an unbound pair does in OPA. */
+function* unifyArrayPairs(as, bs, env) {
+  if (as.length !== bs.length) return;
+  let envs = [{ env, open: as.map((_, i) => i) }];
+  let progress = true;
+  while (progress && envs.length > 0) {
+    progress = false;
+    const next = [];
+    for (const state of envs) {
+      const open = [];
+      let e = state.env;
+      for (const i of state.open) {
+        if (isUnboundVarTerm(as[i], e) && isUnboundVarTerm(bs[i], e)) {
+          open.push(i);
+          continue;
+        }
+        const before = e;
+        const steps = [...unifyPair(as[i], bs[i], e)];
+        if (steps.length === 0) {
+          e = null;
+          break;
+        }
+        e = steps[0];
+        if (e !== before) progress = true;
+      }
+      if (e === null) continue;
+      next.push({ env: e, open });
+    }
+    envs = next;
+  }
+  for (const state of envs) if (state.open.length === 0) yield state.env;
+}
+
+function* evaluateUnify(node, env) {
+  for (const e of unifyPair(node.args[0], node.args[1], env)) yield [true, e];
+}
+
+function* evaluateUnifyAssign(node, env) {
+  const [lhs, rhs] = node.args;
+  if (!isPatternTerm(lhs)) return;
+  for (const [val, e] of evaluate(rhs, env)) {
+    for (const e2 of match(lhs, val, e)) yield e2;
+  }
+}
+
+function isUnifyCall(term, name) {
+  return term.kind === 'Call' && term.target?.kind === 'builtin' && term.target.name === name;
+}
+
 /** The [value, env] pairs of `term` under `env`. */
 export function evaluate(term, env) {
   if (COLLECTIONS.has(term.kind)) return evalCollection(term, env);
+  if (isArithCall(term)) return evaluateArith(term, env);
+  if (isCompareOrderCall(term)) return evaluateCompareOrder(term, env);
+  if (isUnifyCall(term, 'eq')) return evaluateUnify(term, env);
+  if (isUnifyCall(term, 'assign')) {
+    return (function* () { for (const e of evaluateUnifyAssign(term, env)) yield [true, e]; })();
+  }
   return evaluatorOf(term.kind)(term, env);
 }
 
@@ -159,8 +365,8 @@ function* evalEvery(literal, env) {
 }
 
 function* evalNot(literal, env) {
-  if (literal.kind === 'Expr' && (literal.term?.kind === 'Call'
-    || (literal.term?.kind === 'Scalar' && literal.term.value === false))) return;
+  if (literal.kind === 'Expr' && literal.term?.kind === 'Call'
+    && literal.term.target?.kind === 'function') return;
   const inner = { ...literal, negated: false };
   const it = evalLiteral(inner, env)[Symbol.iterator]();
   const any = !it.next().done;
@@ -203,6 +409,8 @@ function* evalWith(literal, env) {
 export function evalLiteral(literal, env) {
   if (literal.with.length > 0) return evalWith(literal, env);
   if (literal.negated) return evalNot(literal, env);
+  if (literal.kind === 'Expr' && isCompareOrderCall(literal.term)) return evalCompareOrderExpr(literal.term, env);
+  if (literal.kind === 'Expr' && isArithCall(literal.term)) return evalArithExpr(literal.term, env);
   if (literal.kind === 'Some') return [env];
   if (literal.kind === 'SomeIn') return evalSomeIn(literal, env);
   if (literal.kind === 'Every') return evalEvery(literal, env);
