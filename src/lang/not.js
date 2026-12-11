@@ -1,11 +1,21 @@
-// L021-not: Negation: `not expr`, undefined as true. Its row is in DESIGN.md "Leaves". The seed's stub: everything it
-// registers throws this leaf's not-implemented RegoError; the leaf's pull request replaces it whole.
+// L021-not: Negation: `not expr`, undefined as true (DESIGN.md "Evaluation").
 
-import { notImplemented } from '../core/errors.js';
+import { evalLiteral, intercept } from '../core/eval.js';
 import { defineNode, defineSyntax } from '../core/registry.js';
 
-const LEAF = 'L021-not';
-const stub = () => notImplemented(LEAF);
+function parseNot(p, tok) {
+  const inner = p.parseLiteral();
+  return { ...inner, negated: true, text: p.text(tok) };
+}
 
-defineSyntax('literal', 'not', stub);
-defineNode('Not', stub);
+function* evalNot(literal, env) {
+  const inner = { ...literal, negated: false };
+  const it = evalLiteral(inner, env)[Symbol.iterator]();
+  const any = !it.next().done;
+  it.return?.();
+  if (!any) yield env;
+}
+
+defineSyntax('literal', 'not', parseNot);
+defineNode('Not', evalNot);
+intercept('literal', 'Not', (literal, env) => evalNot(literal, env));
