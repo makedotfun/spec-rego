@@ -39,3 +39,11 @@ test('a trailing comma stands; a missing comma or a mixed brace is a parse error
     assert.throws(() => run(query), (err) => err.code === 'rego_parse_error');
   }
 });
+
+test('set and object terms evaluate in term order: the element that sorts first stands', () => {
+  assert.deepEqual(bindings('x := 1; y := {x, 1.0}'), [{ x: 1, y: [1.0] }]);
+  assert.deepEqual(bindings('y := {data.a[0], 10.0}'), [{ y: [10.0] }]);
+  assert.deepEqual(bindings('x := [1]; y := {[1.0], x}'), [{ x: [1], y: [[1]] }]);
+  assert.deepEqual(bindings('x := 1; y := {x: "a", 1.0: "b"}'), [{ x: 1, y: { '1.0': 'a' } }]);
+  assert.deepEqual(bindings('y := {data.a[0]: "a", 10.0: "b"}'), [{ y: { '10.0': 'a' } }]);
+});
