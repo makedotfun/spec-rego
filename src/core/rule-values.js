@@ -11,7 +11,7 @@
 // its first value that differs from that one, at most ten in all (a line `...` stands for the rest), in the order of
 // the rules' places in the source. A value is written on one line, cut after 80 characters.
 
-import { CODES, InternalError, regoError } from './errors.js';
+import { CODES, InternalError, RegoError, regoError } from './errors.js';
 import { evalBody, evaluate, match } from './eval.js';
 import { num } from './number.js';
 import { ruleOf } from './registry.js';
@@ -122,16 +122,35 @@ export function* matchAll(patterns, values, i, env) {
   for (const e of match(patterns[i], values[i], env)) yield* matchAll(patterns, values, i + 1, e);
 }
 
+const BUILTIN_CODES = new Set([CODES.evalBuiltin, CODES.evalType]);
+
+/** Sets a builtin's failure aside as undefined (strict: it stops the query); other errors pass through. */
+export function guardBuiltin(ctx, err) {
+  if (!(err instanceof RegoError && BUILTIN_CODES.has(err.code))) throw err;
+  ctx.builtinErrors.push(err);
+  if (ctx.strict) throw err;
+}
+
 /**
  * The [value, rule] pairs the one rule `rule` gives from each env of `starts`: its body runs from there and its head
  * value is read under every answer (a rule with no value written is true). With `once`, the first answer alone.
  */
 export function* ruleValues(rule, starts, once = false) {
   for (const start of starts) {
-    for (const env of evalBody(rule.body, start)) {
-      if (rule.value === null) yield [true, rule];
-      else for (const [value] of evaluate(rule.value, env)) yield [value, rule];
-      if (once) return;
+    try {
+      for (const env of evalBody(rule.body, start)) {
+        if (rule.value === null) yield [true, rule];
+        else {
+          try {
+            for (const [value] of evaluate(rule.value, env)) yield [value, rule];
+          } catch (err) {
+            guardBuiltin(start.ctx, err);
+          }
+        }
+        if (once) return;
+      }
+    } catch (err) {
+      guardBuiltin(start.ctx, err);
     }
   }
 }
@@ -201,8 +220,8 @@ function frameText(text) {
   return line.length > FRAME_TEXT_LENGTH ? `${line.slice(0, FRAME_TEXT_LENGTH).join('')}...` : line.join('');
 }
 
-// The line a rule starts at: the parser's `line`, or one found by the rule's text in its module's.
-function lineOf(rule, program) {
+// The line a rule starts at: the parser's `line`, or one found by its text in its module's (else branches).
+export function lineOf(rule, program) {
   const known = rule.line ?? rule.loc?.line ?? rule.location?.line ?? rule.location?.row;
   if (Number.isInteger(known)) return known;
   const source = program?.modules?.[rule.module]?.text;

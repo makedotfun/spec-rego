@@ -7,6 +7,7 @@ import { Env } from './env.js';
 import { CODES, RegoError, regoError } from './errors.js';
 import { evalBody, evaluate } from './eval.js';
 import { landedRule } from './landed.js';
+import { guardBuiltin, lineOf } from './rule-values.js';
 import { textOf } from './text.js';
 import { equal } from './value.js';
 
@@ -18,9 +19,19 @@ const BUILT = new Set(['ArrayTerm', 'ObjectTerm', 'SetTerm', 'Call']);
 
 /** The values of `rule`'s head under each env of its body: `true` for a head without one. */
 export function* headValues(rule, env) {
-  for (const e of evalBody(rule.body, env)) {
-    if (rule.value === null) yield true;
-    else for (const [value] of evaluate(rule.value, e)) yield value;
+  try {
+    for (const e of evalBody(rule.body, env)) {
+      if (rule.value === null) yield true;
+      else {
+        try {
+          for (const [value] of evaluate(rule.value, e)) yield value;
+        } catch (err) {
+          guardBuiltin(env.ctx, err);
+        }
+      }
+    }
+  } catch (err) {
+    guardBuiltin(env.ctx, err);
   }
 }
 
@@ -35,21 +46,34 @@ function* firstBranch(rule, env) {
 /** The `accepts` of a caller that takes every value. */
 export const anyValue = () => true;
 
+/** A value a definition gives, with the rule of its chain that gave it (for a conflict error's lines). */
+export class Given {
+  constructor(value, rule) {
+    this.value = value;
+    this.rule = rule;
+  }
+}
+
 /**
  * The values the definition `rule` gives under `env` (the Env its body starts from): its head's, or, when it gives
  * none, its `else` chain's. `args` are a function's argument values; a value `accepts(value)` refuses, one a call's
- * output cannot take, counts as not given.
+ * output cannot take, counts as not given. Each value is a `Given` naming the rule that gave it.
  */
 export function* definitionValues(rule, env, args = null, accepts = anyValue) {
   let defined = false;
   for (const value of headValues(rule, env)) {
     if (!accepts(value)) continue;
     defined = true;
-    yield value;
+    yield new Given(value, rule);
   }
   if (defined || rule.else === null) return;
+  const entries = landedRule('else', 'entries');
+  if (entries !== undefined) {
+    for (const [value, branch] of entries(rule, env, args, accepts)) yield new Given(value, branch);
+    return;
+  }
   const chain = landedRule('else', 'values') ?? firstBranch;
-  for (const value of chain(rule, env, args, accepts)) if (accepts(value)) yield value;
+  for (const value of chain(rule, env, args, accepts)) if (accepts(value)) yield new Given(value, rule.else);
 }
 
 /** The value of `ruleSet`'s default under `ctx`, or undefined. */
@@ -94,10 +118,11 @@ function conflicting(rules, ctx, valuesOf) {
   ctx.strict = false;
   try {
     for (const rule of rules) {
-      for (const value of valuesOf(rule)) {
+      for (const given of valuesOf(rule)) {
+        const { value, rule: from } = given instanceof Given ? given : { value: given, rule };
         if (found.length > 0 && equal(value, found[0].value)) continue;
         if (found.length === LISTED) return { found, more: true };
-        found.push({ value, rule });
+        found.push({ value, rule: from, line: lineOf(from, ctx.program) });
         if (found.length > 1) break;
       }
     }
@@ -111,7 +136,7 @@ function conflicting(rules, ctx, valuesOf) {
 }
 
 function conflictError(what, { found, more }) {
-  const lines = found.map(({ value, rule }) => `\n  ${quoted(value)} at module-${rule.module}.rego:${rule.line}`);
+  const lines = found.map(({ value, rule, line }) => `\n  ${quoted(value)} at module-${rule.module}.rego:${line}`);
   return regoError(CODES.evalConflict, `${what}:${lines.join('')}${more ? '\n  ...' : ''}`);
 }
 
@@ -124,7 +149,8 @@ export function agreedValue(ruleSet, what, ctx, valuesOf) {
   const settled = settledByFirst(ruleSet.rules);
   let agreed;
   for (const rule of ruleSet.rules) {
-    for (const value of valuesOf(rule)) {
+    for (const given of valuesOf(rule)) {
+      const value = given instanceof Given ? given.value : given;
       if (settled) return value;
       if (agreed === undefined) agreed = value;
       else if (!equal(value, agreed)) throw conflictError(what, conflicting(ruleSet.rules, ctx, valuesOf));
