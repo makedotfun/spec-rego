@@ -1,16 +1,18 @@
-// L015-compare: `==`, `!=`, `<`, `<=`, `>`, `>=` over OPA's total order. Its row is in DESIGN.md "Leaves". The seed's
-// stub: everything it registers throws this leaf's not-implemented RegoError; the leaf's pull request replaces it
-// whole.
+// L015-compare: `==`, `!=`, `<`, `<=`, `>`, `>=` over OPA's total order. Its row is in DESIGN.md "Leaves". Each
+// builtin is a value function of two arguments of any type: it answers compare()'s verdict on them — `==` when
+// compare() says 0, `!=` when it says anything else, the order builtins by its sign. No operand can be the wrong
+// type (the declaration is (any, any) for all six), and a comparison never leaves a call undefined: it always
+// answers true or false, whatever the values are.
 
-import { notImplemented } from '../core/errors.js';
+import { compare } from '../core/value.js';
 import { defineBuiltin } from '../core/registry.js';
 
-const LEAF = 'L015-compare';
-const stub = () => notImplemented(LEAF);
+/** The value function of a comparison: `test` reads compare()'s -1, 0 or 1. */
+const compareWith = (test) => (args) => test(compare(args[0], args[1]));
 
-defineBuiltin('equal', { fn: stub });
-defineBuiltin('neq', { fn: stub });
-defineBuiltin('lt', { fn: stub });
-defineBuiltin('lte', { fn: stub });
-defineBuiltin('gt', { fn: stub });
-defineBuiltin('gte', { fn: stub });
+defineBuiltin('equal', { fn: compareWith((c) => c === 0) });
+defineBuiltin('neq', { fn: compareWith((c) => c !== 0) });
+defineBuiltin('lt', { fn: compareWith((c) => c < 0) });
+defineBuiltin('lte', { fn: compareWith((c) => c <= 0) });
+defineBuiltin('gt', { fn: compareWith((c) => c > 0) });
+defineBuiltin('gte', { fn: compareWith((c) => c >= 0) });
