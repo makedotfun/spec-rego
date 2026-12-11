@@ -15,6 +15,7 @@
 import { InternalError } from './errors.js';
 import { num } from './number.js';
 import { matchOf, nodeOf } from './registry.js';
+import { divide, multiply, add, subtract, remainder } from '../builtins/arith.js';
 import { arrayOf, equal, isArray, isObject, isSet, objectOf, setOf } from './value.js';
 
 function evaluatorOf(kind) {
@@ -51,7 +52,6 @@ function* evalCollection(term, env) {
     for (const [pairs, e] of evalEntries(term.entries, env, 0, [])) yield [objectOf(pairs), e];
   } else if (term.kind === 'SetTerm') {
     for (const [vals, e] of evalItems(term.items, env, 0, [])) {
-      if (vals.some((v) => isArray(v) || isObject(v) || isSet(v))) continue;
       yield [setOf(vals), e];
     }
   } else {
@@ -61,34 +61,67 @@ function* evalCollection(term, env) {
 
 const COLLECTIONS = new Set(['ArrayTerm', 'ObjectTerm', 'SetTerm']);
 
-// Interception. A leaf that lands over this core takes the evaluation of a node kind over without touching the
-// files that hold it: intercept(table, kind, run) puts `run` in front of what evaluate ('node'), match ('match') or
-// evalLiteral ('literal': a literal's kind, 'With' for one with modifiers, 'Not' for a negated one) does for nodes
-// of `kind`. `run` gets the same arguments and, last, `next`: a function of no argument that gives what the
-// evaluation before it gives. Several registrations of one kind chain, the latest asked first.
-const intercepts = new Map();
-
-/** Registers `run(node, env, next)` (`run(term, value, env, next)` for 'match') in front of the evaluation of `kind`. */
-export function intercept(table, kind, run) {
-  const key = `${table}:${kind}`;
-  intercepts.set(key, [...(intercepts.get(key) ?? []), run]);
+/** The envs under which a bare arithmetic expression holds (L038-arith). */
+function* evalArithExpr(node, env) {
+  for (const [value, e] of evaluateArith(node, env)) if (holds(value)) yield e;
 }
 
-function intercepted(table, kind, base, args) {
-  const chain = intercepts.get(`${table}:${kind}`);
-  if (chain === undefined) return base(...args);
-  const from = (i) => (i < 0 ? base(...args) : chain[i](...args, () => from(i - 1)));
-  return from(chain.length - 1);
+
+// L038-arith (shared core): `plus`, `minus`, `mul`, `div`, `rem` — exact arbitrary-precision
+// arithmetic and set difference live in src/builtins/arith.js; the calls are answered here, where
+// every evaluation funnels through, so the leaf's type errors and the strict-builtin-errors
+// switch apply the way OPA v1.23.0 applies them.
+const ARITH = new Map([
+  ['plus', { fn: add, arity: 2 }],
+  ['minus', { fn: subtract, arity: 2 }],
+  ['mul', { fn: multiply, arity: 2 }],
+  ['div', { fn: divide, arity: 2 }],
+  ['rem', { fn: remainder, arity: 2 }],
+]);
+
+function isArithCall(term) {
+  return term.kind === 'Call' && term.target?.kind === 'builtin' && ARITH.has(term.target.name);
 }
 
-function evaluateNode(term, env) {
-  if (COLLECTIONS.has(term.kind)) return evalCollection(term, env);
-  return evaluatorOf(term.kind)(term, env);
+function* evalArithArgs(terms, env, index = 0, acc = []) {
+  if (index === terms.length) {
+    yield [acc, env];
+    return;
+  }
+  for (const [val, e] of evaluate(terms[index], env)) {
+    yield* evalArithArgs(terms, e, index + 1, [...acc, val]);
+  }
 }
+
+function* evaluateArith(node, env) {
+  const { fn, arity } = ARITH.get(node.target.name);
+  const hasOut = node.args.length === arity + 1;
+  if (node.args.length !== arity && !hasOut) return;
+  const inputTerms = hasOut ? node.args.slice(0, arity) : node.args;
+  const outputTerm = hasOut ? node.args[arity] : null;
+  for (const [vals, e] of evalArithArgs(inputTerms, env)) {
+    let value;
+    try {
+      value = fn(vals[0], vals[1]);
+    } catch (err) {
+      // A rego_type_error aborts the query; a builtin error stops only under --strict-builtin-errors.
+      if (err?.code === 'rego_type_error' || e.ctx.strict) throw err;
+      continue;
+    }
+    if (outputTerm === null) {
+      yield [value, e];
+      continue;
+    }
+    for (const e2 of match(outputTerm, value, e)) yield [true, e2];
+  }
+}
+
 
 /** The [value, env] pairs of `term` under `env`. */
 export function evaluate(term, env) {
-  return intercepted('node', term.kind, evaluateNode, [term, env]);
+  if (COLLECTIONS.has(term.kind)) return evalCollection(term, env);
+  if (isArithCall(term)) return evaluateArith(term, env);
+  return evaluatorOf(term.kind)(term, env);
 }
 
 function* matchItems(items, values, env, index) {
@@ -115,11 +148,7 @@ function* matchObject(term, value, env, index) {
 }
 
 /** The envs under which `term` equals `value`. */
-export function match(term, value, env) {
-  return intercepted('match', term.kind, matchTerm, [term, value, env]);
-}
-
-function* matchTerm(term, value, env) {
+export function* match(term, value, env) {
   if (term.kind === 'ArrayTerm') {
     if (isArray(value) && value.length === term.items.length) {
       yield* matchItems(term.items, value, env, 0);
@@ -229,12 +258,8 @@ function* evalWith(literal, env) {
 
 /** The envs under which the body literal `literal` holds. */
 export function evalLiteral(literal, env) {
-  const kind = literal.with.length > 0 ? 'With' : literal.negated ? 'Not' : literal.kind;
-  return intercepted('literal', kind, evalLiteralNode, [literal, env]);
-}
-
-function evalLiteralNode(literal, env) {
   if (literal.with.length > 0) return evalWith(literal, env);
+  if (literal.kind === 'Expr' && isArithCall(literal.term)) return evalArithExpr(literal.term, env);
   if (literal.negated) return evalNot(literal, env);
   if (literal.kind === 'Some') return [env];
   if (literal.kind === 'SomeIn') return evalSomeIn(literal, env);
