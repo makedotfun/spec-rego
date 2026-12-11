@@ -24,7 +24,12 @@ test('membership answers true or false as a term', () => {
 });
 
 test('membership iterates a collection bound by unification', () => {
-  assert.deepEqual(rule('\t[10, 20][_] = v\n\tv in [10, 20]\n\tx := v'), [{ bindings: { x: 10 }, expressions: [{ text: 'data.test.p = x', value: true }] }]);
+  const contains = JSON.parse(rego({
+    modules: ['package test\n\np contains x if {\n\t[10, 20][_] = v\n\tv in [10, 20]\n\tx := v\n}\n'],
+    query: 'data.test.p = x',
+    data: '{}',
+  }));
+  assert.deepEqual(contains, [{ bindings: { x: [10, 20] }, expressions: [{ text: 'data.test.p = x', value: true }] }]);
   assert.throws(() => rule('\tv in [10, 20]\n\tx := v'), (err) => {
     assert.deepEqual([err.name, err.code, err.message], ['RegoError', 'rego_unsafe_var_error', 'var v is unsafe']);
     return true;
