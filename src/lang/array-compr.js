@@ -1,11 +1,28 @@
-// L026-array-compr: Array comprehensions `[t | body]`. Its row is in DESIGN.md "Leaves". The seed's stub: everything
-// it registers throws this leaf's not-implemented RegoError; the leaf's pull request replaces it whole.
+// L026-array-compr: Array comprehensions `[t | body]` (DESIGN.md "Leaves"). The collections leaf's parser hands
+// a `|` after a first element to this leaf's syntax entry, the first element read and the `|` consumed; what
+// follows is the comprehension's body, literals up to the closing `]`. A body that is no body but a list
+// (`[a | b, c]`) fails here at its comma, and the collections parser reads the `|` as the operator after all.
+// The value is the array of the head's values in the order the body yields them (evaluate.js); the safety of
+// comprehension scopes is collect.js's, for this kind and the two that follow it.
 
-import { notImplemented } from '../core/errors.js';
 import { defineNode, defineSyntax } from '../core/registry.js';
+import { arrayOf } from '../core/value.js';
+import { comprValues } from './array-compr/evaluate.js';
+import './array-compr/collect.js';
+import './array-compr/review.js';
+import './array-compr/spelling.js';
 
-const LEAF = 'L026-array-compr';
-const stub = () => notImplemented(LEAF);
+function parseArrayCompr(p, term, open) {
+  const body = p.parseBody(']');
+  if (body.length === 0) p.fail('unexpected "]" token: expected comprehension body');
+  return { kind: 'ArrayCompr', text: p.text(open), term, body };
+}
 
-defineSyntax('comprehension', 'array', stub);
-defineNode('ArrayCompr', stub);
+function* evalArrayCompr(node, env) {
+  const values = [];
+  for (const [value] of comprValues(node, env)) values.push(value);
+  yield [arrayOf(values), env];
+}
+
+defineSyntax('comprehension', 'array', parseArrayCompr);
+defineNode('ArrayCompr', evalArrayCompr);
