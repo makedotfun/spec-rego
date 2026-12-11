@@ -1,150 +1,97 @@
-// Body and literal parsing for L003-parser: literals, `with` modifiers, separators.
+// L003-parser (bodies): bodies and literals (DESIGN.md "Parser", "Grammar"). parseBody(p, close) takes the literals
+// up to the token `close` (consumed); parseLiteral(p) takes one literal: a keyword literal (not/some/every) from
+// the syntax table, else a term with an optional `=`/`:=` second term, `with` modifiers, and `and`/`or` when the
+// module enabled them. A query's literals need no separator but may not end in `;`; a rule's body needs `;` or
+// a newline between its literals, and may end in `;` before `}`. A `:=` target named input or data is a variable,
+// not the root document.
 
-import { CODES } from '../core/errors.js';
+import { CODES, regoError } from '../core/errors.js';
+import { ASSIGN, UNIFY } from '../core/syntax.js';
 import { syntaxOf } from '../core/registry.js';
-import { ASSIGN, UNIFY, tokenKey } from '../core/syntax.js';
-import { makeBuiltinRef, parseRefSuffixes, parseTermImpl, tryCommaIn } from './expr.js';
+import { callOf, parseTerm, refOf } from './terms.js';
 
-const DANGLING_KEYWORDS = new Set(['not', 'some', 'every']);
-
-function parseWithTarget(p) {
-  const start = p.peek();
-  if (start.type !== 'ident' && !(start.type === 'keyword' && p.peek(1).value === '.')) {
-    p.fail('expected ref after "with"');
-  }
-  p.next();
-  const base = { kind: 'Ref', text: start.text, head: { kind: 'Var', name: start.value, text: start.text }, path: [] };
-  return parseRefSuffixes(p, base, start, false);
+function parseFail(message) {
+  throw regoError(CODES.parse, message);
 }
 
-function parseWithModifiers(p) {
-  const mods = [];
-  while (p.accept('with')) {
-    const target = parseWithTarget(p);
-    p.expect('as');
-    const value = parseTermImpl(p, 0);
-    mods.push({ target, value });
+/** parseBody(p, close): the literals up to the token `close` (consumed); `close` is '}' or 'eof'. */
+export function parseBody(p, close) {
+  const literals = [];
+  for (;;) {
+    if (p.at(close)) {
+      p.next();
+      return literals;
+    }
+    literals.push(parseLiteral(p));
+    if (p.at(close)) {
+      p.next();
+      return literals;
+    }
+    if (p.at(';')) {
+      p.next();
+      if (p.at(close)) parseFail('unexpected ; at end of body');
+      continue;
+    }
+    if (p.peek().nl) continue;
+    if (close === 'eof') continue;
+    parseFail('expected ; or }');
   }
-  return mods;
 }
 
-function parseExprLiteral(p, start) {
-  let term = tryCommaIn(p, parseTermImpl(p, 0));
+/** The first term of a literal, with an optional `=`/`:=` second term, as a Call of eq or assign. */
+function literalTerm(p, start) {
+  let term = parseTerm(p, 0, true);
+  if (p.at(':=')) {
+    if (term.kind === 'Ref' && term.head.kind === 'Var' && (term.head.name === 'data' || term.head.name === 'input')
+      && term.path.length === 0) {
+      term = { kind: 'Var', text: term.text, name: term.head.name };
+    }
+  }
   if (p.at('=') || p.at(':=')) {
     const op = p.next();
-    const right = parseTermImpl(p, 0);
-    const fnName = op.value === ':=' ? ASSIGN : UNIFY;
-    term = { kind: 'Call', text: p.text(start), fn: makeBuiltinRef(fnName), args: [term, right], target: null, infix: op.value };
+    const rhs = parseTerm(p, 0, true);
+    term = callOf(op.value === ':=' ? ASSIGN : UNIFY, [term, rhs], p.textFrom(start), null, op.text);
   }
-  return { kind: 'Expr', text: p.text(start), term, negated: false, with: [] };
+  return term;
 }
 
-function parseVarTerm(p) {
+/** The `with` modifiers after a literal's term. */
+function withModifiers(p) {
+  const withMods = [];
+  while (p.at('with')) {
+    p.next();
+    let target = parseTerm(p, 0, false);
+    if (target.kind === 'Var') target = refOf(target, [], target.text);
+    if (target.kind !== 'Ref') parseFail('expected a ref after with');
+    p.expect('as');
+    const value = parseTerm(p, 0, false);
+    withMods.push({ target, value });
+  }
+  return withMods;
+}
+
+/** The literal `literal` with its `and`/`or` tail, when the module enabled it. */
+function logicTail(p, literal) {
+  if (p.inQuery || p.logic.length === 0) return literal;
   const tok = p.peek();
-  if (tok.type !== 'ident') p.fail('expected variable');
-  p.next();
-  return { kind: 'Var', name: tok.value, text: tok.text };
+  if (tok.type !== 'ident' || (tok.value !== 'and' && tok.value !== 'or') || !p.logic.includes(tok.value)) return literal;
+  const entry = syntaxOf('logic', tok.value);
+  if (entry === undefined) parseFail(`logic ${tok.value} is not implemented`);
+  return entry(p, literal, tok);
 }
 
-// Fallback literal forms (not / some / some-in / every) when their syntax leaf is a stub.
-function parseKeywordLiteral(p, start) {
-  if (start.value === 'not') {
-    p.next();
-    const inner = parseExprLiteral(p, start);
-    return { ...inner, negated: true, text: p.text(start) };
-  }
-  if (start.value === 'some') {
-    p.next();
-    const first = parseVarTerm(p);
-    if (p.accept('in')) {
-      const domain = parseTermImpl(p, 0);
-      return { kind: 'SomeIn', text: p.text(start), key: null, value: first, domain, negated: false, with: [] };
-    }
-    if (p.at(',')) {
-      const mark = p.mark();
-      p.next();
-      const second = parseVarTerm(p);
-      if (p.accept('in')) {
-        const domain = parseTermImpl(p, 0);
-        return { kind: 'SomeIn', text: p.text(start), key: first, value: second, domain, negated: false, with: [] };
-      }
-      p.reset(mark);
-      const vars = [first];
-      while (p.accept(',')) vars.push(parseVarTerm(p));
-      return { kind: 'Some', text: p.text(start), vars, negated: false, with: [] };
-    }
-    return { kind: 'Some', text: p.text(start), vars: [first], negated: false, with: [] };
-  }
-  if (start.value === 'every') {
-    p.next();
-    const first = parseVarTerm(p);
-    let key = null;
-    let value = first;
-    if (p.accept(',')) {
-      key = first;
-      value = parseVarTerm(p);
-    }
-    p.expect('in');
-    const domain = parseTermImpl(p, 0);
-    p.expect('{');
-    const body = parseBodyImpl(p, '}');
-    return { kind: 'Every', text: p.text(start), key, value, domain, body, negated: false, with: [] };
-  }
-  return null;
-}
-
-export function parseLiteralImpl(p) {
+/** parseLiteral(p): one literal of the body or query. */
+export function parseLiteral(p) {
   const start = p.peek();
-  const key = tokenKey(start);
-  if (start.type === 'keyword' && DANGLING_KEYWORDS.has(start.value)) {
+  if (start.type === 'keyword' && (start.value === 'not' || start.value === 'some' || start.value === 'every')) {
     const after = p.peek(1);
-    if (after.type === 'eof' || after.value === '}' || after.value === ';') {
-      p.fail(`unexpected ${after.type === 'eof' ? 'eof' : JSON.stringify(after.value)} token after "${start.value}"`);
+    if (!(after.type === 'punct' && after.value === '.')) {
+      const entry = syntaxOf('literal', start.value);
+      if (entry === undefined) parseFail(`literal ${start.value} is not implemented`);
+      return entry(p, start);
     }
   }
-  const litFn = syntaxOf('literal', key);
-  let lit;
-  if (litFn !== undefined) {
-    const mark = p.mark();
-    try {
-      lit = litFn(p, p.next());
-    } catch (err) {
-      if (err?.code !== CODES.notImplemented) throw err;
-      p.reset(mark);
-      lit = parseKeywordLiteral(p, start);
-      if (lit === null) throw err;
-    }
-  } else {
-    lit = parseExprLiteral(p, start);
-  }
-  const mods = parseWithModifiers(p);
-  if (mods.length > 0) {
-    lit = { ...lit, with: [...lit.with, ...mods], text: p.text(start) };
-  }
-  const next = p.peek();
-  if (next.type === 'ident' && p.logic.has(next.value)) {
-    const logicFn = syntaxOf('logic', next.value);
-    if (logicFn !== undefined) return logicFn(p, lit, p.next());
-  }
-  return lit;
-}
-
-export function parseBodyImpl(p, close) {
-  const literals = [];
-  if (p.at(close)) {
-    if (close === 'eof') return literals;
-    p.expect(close);
-    return literals;
-  }
-  for (;;) {
-    literals.push(parseLiteralImpl(p));
-    if (p.at(close)) break;
-    if (p.accept(';')) {
-      if (p.at(close)) p.fail('unexpected trailing semicolon');
-    } else if (!p.peek().nl && close !== 'eof') {
-      p.fail('expected ";" or newline between expressions');
-    }
-  }
-  p.expect(close);
-  return literals;
+  const term = literalTerm(p, start);
+  const literal = { kind: 'Expr', text: p.textFrom(start), term, negated: false, with: withModifiers(p) };
+  return logicTail(p, literal);
 }

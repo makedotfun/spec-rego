@@ -1,0 +1,7 @@
+# L005-eval — the evaluation core
+
+`src/eval/eval.js` registers the node evaluators Scalar, Var, Ref, Call and Expr, the Var matcher, and exports `evalArgs(terms, env)` and `dataAt(path, env)`; `src/eval/eval/data.js` holds the document walks.
+
+A scalar yields its value; a variable yields its binding; a ref walks its head — `data` through the rule tree and the base data, `input` through the input document, another variable through its value, any other term through its values. A call runs its special (which yields envs, the call's value being `true`), its builtin or its function, with one argument more than the arity matched against the output. A plain expression holds for each value that holds, and a call with an output argument holds however its value falls. A builtin's `eval_type_error` or `eval_builtin_error` is set aside in the Context; every other error stops the query at once. A call whose target the compiler left null is an internal error.
+
+Walking: a value lookup indexes an array by a number that is integer-valued with no exponent, finds an object key by value equality, and takes a set member as asked; a base-data lookup indexes an array by a string of digits (`01` included) or such a number, finds an object key of a number's text, and finds nothing for a boolean or null key. An unbound variable enumerates an object's keys, an array's indices, a set's elements, all in `compare()` order; a string has no keys. The extent of a node is the `extent` hook when a leaf has registered one, else its base value overlaid with its children's extents.

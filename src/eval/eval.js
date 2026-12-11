@@ -1,277 +1,178 @@
-// L005-eval: The evaluation core (DESIGN.md "Evaluation" and "Rules and documents").
+// L005-eval: The evaluation core (DESIGN.md "Evaluation"). Scalars yield their value; a variable yields its
+// binding; a ref walks its head (data through the rule tree and the base data, input through the input document,
+// another variable through its value, any other term through its values); a call runs its special, its builtin or
+// its function, with one argument more than the arity matched against the output; a plain expression holds for
+// each value that holds, and a call with an output argument holds however its value falls. A builtin's
+// eval_type_error or eval_builtin_error is set aside in the Context (in strict mode the public API throws the
+// first of them after the rows are collected); every other error stops the query at once. A call whose target the
+// compiler left null is an internal error. evalArgs(terms, env) is every [values, env] of the argument terms,
+// left to right; dataAt(path, env) the value at the ground data path `path`, rules evaluated, or undefined.
 
-import { treeNodeAt } from '../compiler/modules.js';
+import { CODES, InternalError, RegoError } from '../core/errors.js';
+import { evaluate, match } from '../core/eval.js';
 import { catalogueEntry } from '../core/catalogue.js';
-import { Env } from '../core/env.js';
-import { CODES, RegoError } from '../core/errors.js';
-import { evalBody, evaluate, match } from '../core/eval.js';
-import { builtinOf, defineMatch, defineNode, specialOf } from '../core/registry.js';
-import { refPathText, textOfCapped } from '../core/text.js';
+import { builtinOf, defineMatch, defineNode, ruleOf, specialOf } from '../core/registry.js';
 import { equal, holds } from '../core/value.js';
-import { emitResult, evalArgs, evalSimpleBuiltin, SIMPLE_BUILTINS } from './eval/builtins.js';
-import { dataAtGround, valueStep, walkData, walkWithStep } from './eval/lookup.js';
+import { treeNodeAt } from '../compiler/modules.js';
+import { dataAt, extentOf, walkData, walkValue } from './eval/data.js';
 
-/** dataAt(path, env): the value at the ground `data` path `path` (keys), rules evaluated, or undefined. */
-export function dataAt(path, env) {
-  return dataAtGround(path, env);
+/** A builtin error: the kind set aside in the Context instead of stopping the query. */
+function isBuiltinError(e) {
+  return e instanceof RegoError && (e.code === CODES.evalType || e.code === CODES.evalBuiltin);
 }
 
-function* evalScalar(node, env) {
-  yield [node.value, env];
-}
-
-function* evalVar(node, env) {
-  const val = env.lookup(node.name);
-  if (val !== undefined) yield [val, env];
-}
-
-function* matchVar(term, value, env) {
-  const bound = env.lookup(term.name);
-  if (bound !== undefined) {
-    if (equal(bound, value)) yield env;
-  } else {
-    yield env.bind(term.name, value);
+/** Whether the call `call` has an output argument (one argument more than its arity). */
+export function callHasOutput(call, env) {
+  const target = call.target;
+  if (target === null || target === undefined) return false;
+  if (target.kind === 'builtin') {
+    const entry = catalogueEntry(target.name);
+    return entry !== undefined && call.args.length === entry.arity + 1;
   }
+  const node = treeNodeAt(env.ctx.program.tree, target.path);
+  if (node === null || node === undefined || node.rules === null) return false;
+  const first = node.rules.rules[0];
+  return first !== undefined && first.args !== null && call.args.length === first.args.length + 1;
 }
 
-function* evalRef(node, env) {
-  if (node.head.kind === 'Var') {
-    const name = node.head.name;
-    const local = env.lookup(name);
-    if (local !== undefined) {
-      yield* walkWithStep(local, node.path, 0, env, valueStep);
-      return;
-    }
-    if (name === 'input') {
-      yield* walkWithStep(env.ctx.input, node.path, 0, env, valueStep);
-      return;
-    }
-    if (name === 'data') {
-      yield* walkData(node.path, 0, env.ctx.program.tree, env.ctx.data, env);
-      return;
-    }
+/** Whether the call `call` is a special builtin (eq, assign, internal.member_2, internal.member_3). */
+export function callIsSpecial(call) {
+  const target = call.target;
+  return target !== null && target !== undefined && target.kind === 'builtin' && specialOf(target.name) !== undefined;
+}
+
+/** evalArgs(terms, env): every [values, env] of the argument terms, left to right. */
+export function* evalArgs(terms, env) {
+  if (terms.length === 0) {
+    yield [[], env];
     return;
   }
-  for (const [val, e] of evaluate(node.head, env)) {
-    yield* walkWithStep(val, node.path, 0, e, valueStep);
+  const [first, ...rest] = terms;
+  for (const [value, e1] of evaluate(first, env)) {
+    for (const [values, e2] of evalArgs(rest, e1)) yield [[value, ...values], e2];
   }
 }
 
-function isBuiltinEvalError(err) {
-  return err instanceof RegoError && (err.code === CODES.evalType || err.code === CODES.evalBuiltin);
-}
-
-function* evalBuiltinCall(node, name, env) {
-  if (name === 'assign' || name === 'eq') {
-    const run = name === 'assign' ? evalAssign : evalEq;
-    for (const e of run(node, env)) yield [true, e];
-    return;
-  }
-  if (SIMPLE_BUILTINS.has(name)) {
-    yield* evalSimpleBuiltin(node, name, env);
-    return;
-  }
-  const special = specialOf(name);
-  if (special !== undefined) {
-    for (const e of special(node, env)) yield [true, e];
-    return;
-  }
-  const entry = catalogueEntry(name);
-  const impl = builtinOf(name);
-  if (entry === undefined || impl === undefined) return;
-  const hasOut = node.args.length === entry.arity + 1;
-  if (node.args.length !== entry.arity && !hasOut) return;
-  const inputTerms = hasOut ? node.args.slice(0, entry.arity) : node.args;
-  const outputTerm = hasOut ? node.args[entry.arity] : null;
-  for (const [vals, e] of evalArgs(inputTerms, env)) {
-    const bctx = { name, ctx: e.ctx };
+/** The values a builtin call's arguments take, or the builtin error set aside when it fails. */
+function* builtinCall(call, env) {
+  const target = call.target;
+  const entry = catalogueEntry(target.name);
+  const impl = builtinOf(target.name);
+  if (entry === undefined || impl === undefined) throw new InternalError(`no builtin ${target.name}`);
+  const arity = entry.arity;
+  const hasOutput = call.args.length === arity + 1;
+  if (call.args.length !== arity && !hasOutput) throw new InternalError(`call of ${target.name} has ${call.args.length} arguments`);
+  const inputArgs = hasOutput ? call.args.slice(0, arity) : call.args;
+  for (const [values, e1] of evalArgs(inputArgs, env)) {
+    let result;
     try {
-      if (impl.fn !== undefined) {
-        const res = impl.fn(vals, bctx);
-        yield* emitResult(res, outputTerm, e);
-      } else {
-        for (const res of impl.relation(vals, bctx)) {
-          yield* emitResult(res, outputTerm, e);
-        }
+      result = impl.fn !== undefined ? impl.fn(values, { name: target.name, ctx: env.ctx }) : impl.relation(values, { name: target.name, ctx: env.ctx });
+    } catch (e) {
+      if (isBuiltinError(e)) {
+        env.ctx.builtinErrors.push(e);
+        continue;
       }
-    } catch (err) {
-      if (isBuiltinEvalError(err)) {
-        e.ctx.builtinErrors.push(err);
-        if (e.ctx.strict) throw err;
+      throw e;
+    }
+    if (impl.fn !== undefined) {
+      if (result === undefined) continue;
+      if (hasOutput) {
+        for (const e2 of match(call.args[arity], result, e1)) yield [result, e2];
       } else {
-        throw err;
+        yield [result, e1];
       }
-    }
-  }
-}
-
-function* evalFunctionCall(node, path, env) {
-  const treeNode = treeNodeAt(env.ctx.program.tree, path);
-  const ruleSet = treeNode?.rules;
-  if (!ruleSet) return;
-  const arity = ruleSet.rules[0]?.args?.length ?? ruleSet.default?.args?.length ?? 0;
-  const hasOut = node.args.length === arity + 1;
-  if (node.args.length !== arity && !hasOut) return;
-  const inputTerms = hasOut ? node.args.slice(0, arity) : node.args;
-  const outputTerm = hasOut ? node.args[arity] : null;
-  for (const [vals, e] of evalArgs(inputTerms, env)) {
-    for (const res of callFunctionValues(ruleSet, vals, e)) {
-      yield* emitResult(res, outputTerm, e);
-    }
-  }
-}
-
-function* matchArgs(patterns, vals, env, index) {
-  if (index === patterns.length) {
-    yield env;
-    return;
-  }
-  for (const e of match(patterns[index], vals[index], env)) {
-    yield* matchArgs(patterns, vals, e, index + 1);
-  }
-}
-
-// A user function's values for one call: each definition whose arguments match and whose body
-// holds; conflicting values are OPA's conflict error, a default answers when no definition does.
-function callFunctionValues(ruleSet, vals, env) {
-  const depth = (env.ctx.fnDepth ?? 0) + 1;
-  if (depth > 100) {
-    throw new RegoError([{
-      code: CODES.recursion,
-      message: `function ${refPathText(ruleSet.path)} is recursive`,
-    }]);
-  }
-  env.ctx.fnDepth = depth;
-  try {
-    return callFunctionValuesInner(ruleSet, vals, env);
-  } finally {
-    env.ctx.fnDepth = depth - 1;
-  }
-}
-
-function callFunctionValuesInner(ruleSet, vals, env) {
-  const base = Env.of(env.ctx);
-  let first = null;
-  const differing = [];
-  for (const rule of ruleSet.rules.slice(0, 1)) {
-    let diff = null;
-    for (const e1 of matchArgs(rule.args ?? [], vals, base, 0)) {
-      for (const e2 of evalBody(rule.body, e1)) {
-        const values = rule.value === null ? [true] : [...evaluate(rule.value, e2)].map(([v]) => v);
-        for (const v of values) {
-          if (first === null) first = { value: v, rule };
-          else if (diff === null && !equal(v, first.value)) diff = { value: v, rule };
+    } else {
+      for (const value of result) {
+        if (hasOutput) {
+          for (const e2 of match(call.args[arity], value, e1)) yield [value, e2];
+        } else {
+          yield [value, e1];
         }
       }
     }
-    if (diff !== null) differing.push(diff);
-  }
-  if (first === null) return [];
-  if (differing.length > 0) {
-    const lines = [first, ...differing]
-      .map(({ value, rule }) => `  ${textOfCapped(value, 80)} at module-${rule.module}.rego:${rule.line}`)
-      .join('\n');
-    throw new RegoError([{
-      code: CODES.evalConflict,
-      message: `function ${refPathText(ruleSet.path)} produced conflicting values for the same inputs:\n${lines}`,
-    }]);
-  }
-  return [first.value];
-}
-
-function* evalCall(node, env) {
-  if (node.target === null) return;
-  if (node.target.kind === 'builtin') {
-    yield* evalBuiltinCall(node, node.target.name, env);
-  } else if (node.target.kind === 'function') {
-    yield* evalFunctionCall(node, node.target.path, env);
   }
 }
 
-function* evalAssign(node, env) {
-  const [lhs, rhs] = node.args;
-  if (lhs.kind === 'ObjectTerm') return;
-  if (lhs.kind === 'Var' && (lhs.name === 'input' || lhs.name === 'data')) return;
-  for (const [val, e] of evaluate(rhs, env)) yield* match(lhs, val, e);
-}
-
-function isUnboundVar(term, env) {
-  return term.kind === 'Var' && env.lookup(term.name) === undefined;
-}
-
-function* unifyTerms(a, b, env) {
-  if (isUnboundVar(a, env)) {
-    for (const [val, e] of evaluate(b, env)) yield e.bind(a.name, val);
-    return;
-  }
-  if (isUnboundVar(b, env)) {
-    for (const [val, e] of evaluate(a, env)) yield e.bind(b.name, val);
-    return;
-  }
-  const objPat = (t) => t.kind === 'ObjectTerm';
-  const refCall = (t) => t.kind === 'Ref' || t.kind === 'Call';
-  if ((objPat(a) && refCall(b)) || (objPat(b) && refCall(a))) return;
-  if (a.kind === 'ArrayTerm' && b.kind === 'ArrayTerm' && a.items.length === b.items.length) {
-    yield* unifyItems(a.items, b.items, env, 0);
-    return;
-  }
-  let yielded = false;
-  for (const [val, e] of evaluate(a, env)) {
-    for (const e2 of match(b, val, e)) {
-      yielded = true;
-      yield e2;
-    }
-  }
-  if (!yielded) {
-    for (const [val, e] of evaluate(b, env)) yield* match(a, val, e);
-  }
-}
-
-function* unifyItems(as, bs, env, index) {
-  if (index === as.length) {
-    yield env;
-    return;
-  }
-  for (const e of unifyTerms(as[index], bs[index], env)) {
-    yield* unifyItems(as, bs, e, index + 1);
-  }
-}
-
-function* evalEq(node, env) {
-  yield* unifyTerms(node.args[0], node.args[1], env);
-}
-
-function* evalExpr(node, env) {
-  if (node.term.kind === 'Call' && node.term.target?.kind === 'builtin') {
-    const name = node.term.target.name;
-    if (name === 'assign') {
-      yield* evalAssign(node.term, env);
-      return;
-    }
-    if (name === 'eq') {
-      yield* evalEq(node.term, env);
-      return;
-    }
-    if (SIMPLE_BUILTINS.has(name)) {
-      for (const [val, e] of evalSimpleBuiltin(node.term, name, env)) {
-        if (holds(val)) yield e;
+/** The values a function call's arguments take, through the rule set at its path. */
+function* functionCall(call, env) {
+  const target = call.target;
+  const node = treeNodeAt(env.ctx.program.tree, target.path);
+  if (node === undefined || node.rules === null) throw new InternalError(`no function at ${target.path.join('.')}`);
+  const run = ruleOf('function');
+  if (run === undefined) throw new InternalError('no evaluator for rule function');
+  const first = node.rules.rules[0];
+  const arity = first !== undefined && first.args !== null ? first.args.length : 0;
+  const hasOutput = call.args.length === arity + 1;
+  if (call.args.length !== arity && !hasOutput) throw new InternalError(`call of ${target.path.join('.')} has ${call.args.length} arguments`);
+  const inputArgs = hasOutput ? call.args.slice(0, arity) : call.args;
+  for (const [values, e1] of evalArgs(inputArgs, env)) {
+    for (const value of run(node.rules, values, e1)) {
+      if (hasOutput) {
+        for (const e2 of match(call.args[arity], value, e1)) yield [value, e2];
+      } else {
+        yield [value, e1];
       }
-      return;
     }
-    const special = specialOf(name);
-    if (special !== undefined) {
-      yield* special(node.term, env);
-      return;
-    }
-  }
-  for (const [val, e] of evaluate(node.term, env)) {
-    if (holds(val)) yield e;
   }
 }
 
-defineNode('Scalar', evalScalar);
-defineNode('Var', evalVar);
+/** The Call evaluator: a special, a builtin, or a function, with its output argument matched. */
+function* evalCall(call, env) {
+  const target = call.target;
+  if (target === null || target === undefined) throw new InternalError('call has no target');
+  if (target.kind === 'builtin' && specialOf(target.name) !== undefined) {
+    for (const e of specialOf(target.name)(call, env)) yield [true, e];
+    return;
+  }
+  if (target.kind === 'builtin') {
+    yield* builtinCall(call, env);
+    return;
+  }
+  yield* functionCall(call, env);
+}
+
+/** The Ref evaluator: its head, then its path walked into the head's value. */
+function* evalRef(ref, env) {
+  const head = ref.head;
+  if (head.kind === 'Var' && head.name === 'data') {
+    yield* walkData(ref.path, env);
+    return;
+  }
+  if (head.kind === 'Var' && head.name === 'input') {
+    if (env.ctx.input !== undefined) yield* walkValue(env.ctx.input, ref.path, env);
+    return;
+  }
+  if (head.kind === 'Var') {
+    const value = env.lookup(head.name);
+    if (value !== undefined) yield* walkValue(value, ref.path, env);
+    return;
+  }
+  for (const [value, e1] of evaluate(head, env)) yield* walkValue(value, ref.path, e1);
+}
+
+/** The Expr evaluator: the envs under which the expression holds (a call with an output argument always holds). */
+function* evalExpr(literal, env) {
+  const term = literal.term;
+  const always = term.kind === 'Call' && (callHasOutput(term, env) || callIsSpecial(term));
+  for (const [value, e] of evaluate(term, env)) {
+    if (always || holds(value)) yield e;
+  }
+}
+
+defineNode('Scalar', function* (node, env) {
+  yield [node.value, env];
+});
+defineNode('Var', function* (node, env) {
+  const value = env.lookup(node.name);
+  if (value !== undefined) yield [value, env];
+});
 defineNode('Ref', evalRef);
 defineNode('Call', evalCall);
 defineNode('Expr', evalExpr);
-defineMatch('Var', matchVar);
+defineMatch('Var', function* (node, value, env) {
+  const bound = env.lookup(node.name);
+  if (bound === undefined) yield env.bind(node.name, value);
+  else if (equal(bound, value)) yield env;
+});
+
+export { dataAt, extentOf };
