@@ -1,8 +1,7 @@
 // L035-type-check: the `functions` and `types` compile stages (DESIGN.md "Compile stages").
 // checkFunctions reports a call of an undefined function. checkTypes infers every rule's and
-// function's type (a function's parameters from the declared arguments its body passes them to),
-// then checks each call against the catalogue declaration or the inferred signature, each ref
-// against the type it indexes, and reports rego_type_error as OPA v1.23.0 does. Input and base
+// function's type, then checks each call against its declaration or inferred signature and each
+// ref against the type it indexes, reporting rego_type_error as OPA v1.23.0 does. Input and base
 // data are `any`: only what the program itself defines can be known to be wrong.
 
 import { catalogueEntry } from '../core/catalogue.js';
@@ -69,6 +68,9 @@ export function checkFunctions(program) {
       for (const name of vars) locals.add(name);
     }
     if (node.kind === 'Some') for (const v of node.vars) locals.add(v.name);
+    if (node.kind === 'SomeIn' || node.kind === 'Every') {
+      for (const t of [node.key, node.value]) if (t?.kind === 'Var') locals.add(t.name);
+    }
     for (const value of Object.values(node)) {
       if (Array.isArray(value)) for (const item of value) collectLocals(item);
       else if (value !== null && typeof value === 'object' && value.kind !== undefined) collectLocals(value);
@@ -76,7 +78,12 @@ export function checkFunctions(program) {
   };
   for (const mod of orderedModules(program)) {
     for (const rule of mod.rules) {
-      for (const arg of rule.args ?? []) if (arg.kind === 'Var') locals.add(arg.name);
+      const grabArg = (t) => {
+        if (t?.kind === 'Var') locals.add(t.name);
+        else if (t?.kind === 'ArrayTerm' || t?.kind === 'SetTerm') t.items.forEach(grabArg);
+        else if (t?.kind === 'ObjectTerm') t.entries.forEach(([, val]) => grabArg(val));
+      };
+      for (const arg of rule.args ?? []) grabArg(arg);
       collectLocals(rule);
     }
   }
@@ -158,20 +165,57 @@ class Checker {
     return rule.else ? unionOf([own, this.definitionType(rule.else, params)]) : own;
   }
 
-  // A parameter's type from the declared arguments the body passes it straight to.
-  paramConstraints(rule, arity) {
-    const names = (rule.args ?? []).map((arg) => (arg.kind === 'Var' ? arg.name : null));
-    const found = new Array(arity).fill(null);
-    walkCalls(rule, (node) => {
-      if (node.target?.kind !== 'builtin') return;
-      const entry = catalogueEntry(node.target.name);
-      node.args.slice(0, entry.arity).forEach((arg, i) => {
-        if (arg.kind !== 'Var') return;
-        const p = names.indexOf(arg.name);
-        if (p >= 0 && found[p] === null && !isAny(entry.decl.args[i])) found[p] = entry.decl.args[i];
-      });
-    });
-    return found.map((t) => t ?? ANY);
+  // A parameter's type from the declared arguments the bodies pass it straight to, unioned over
+  // every definition: one definition may require a string of it and another a number. A use in a
+  // body outside such an argument (a guard like is_number(t) or t > 0) widens it to any, as OPA
+  // does: the guard, not the call, decides.
+  paramConstraints(defs, arity) {
+    const found = Array.from({ length: arity }, () => []);
+    const widened = new Array(arity).fill(false);
+    const countVars = (node, name) => {
+      if (!node || typeof node !== 'object') return 0;
+      let n = node.kind === 'Var' && node.name === name ? 1 : 0;
+      for (const value of Object.values(node)) {
+        if (Array.isArray(value)) for (const item of value) n += countVars(item, name);
+        else if (value !== null && typeof value === 'object' && value.kind !== undefined) {
+          n += countVars(value, name);
+        }
+      }
+      return n;
+    };
+    for (const rule of defs) {
+      const names = (rule.args ?? []).map((arg) => (arg.kind === 'Var' ? arg.name : null));
+      const typed = new Array(arity).fill(0);
+      const visit = (node, inBody) => {
+        if (node.target?.kind !== 'builtin' && node.target?.kind !== 'function') return;
+        const entry = node.target.kind === 'builtin' ? catalogueEntry(node.target.name) : undefined;
+        const sig = node.target.kind === 'function'
+          ? this.signatures.get(pathKey(node.target.path)) : undefined;
+        const want = entry !== undefined ? entry.decl.args : sig?.params ?? [];
+        const result = entry !== undefined ? entry.decl.result : sig?.result;
+        node.args.forEach((arg, i) => {
+          if (arg.kind !== 'Var') return;
+          const p = names.indexOf(arg.name);
+          if (p < 0) return;
+          const decl = i < want.length ? want[i] : i === want.length ? result : undefined;
+          if (decl !== undefined && !isAny(decl)) {
+            found[p].push(decl);
+            if (inBody) typed[p] += 1;
+          }
+        });
+      };
+      const scan = (r) => {
+        walkCalls(r.value, (node) => visit(node, false));
+        walkCalls(r.key, (node) => visit(node, false));
+        walkCalls(r.body, (node) => visit(node, true));
+        names.forEach((name, p) => {
+          if (name !== null && countVars(r.body, name) > typed[p]) widened[p] = true;
+        });
+        if (r.else) scan(r.else);
+      };
+      scan(rule);
+    }
+    return found.map((ts, p) => (!widened[p] && ts.length > 0 ? unionOf(ts) : ANY));
   }
 
   computeRuleSet(rs) {
@@ -179,15 +223,17 @@ class Checker {
     const defs = [...rs.rules, ...(rs.default ? [rs.default] : [])];
     if (rs.kind === 'function') {
       const arity = defs[0]?.args?.length ?? 0;
-      const params = defs.reduce(
-        (acc, rule) => acc.map((t, i) => (isAny(t) ? this.paramConstraints(rule, arity)[i] : t)),
-        new Array(arity).fill(ANY),
-      );
+      const params = this.paramConstraints(defs, arity);
       const result = unionOf(defs.map((rule) => this.definitionType(rule, params)));
       this.signatures.set(key, { params, result });
       this.ruleTypes.set(key, result);
     } else if (rs.kind === 'set') {
-      this.ruleTypes.set(key, setOf(unionOf(defs.map((rule) => this.definitionType(rule)))));
+      const elems = unionOf(defs.map((rule) => {
+        const env = this.ruleEnv(rule);
+        inferBody(this.ctx, rule.body, env);
+        return inferTerm(this.ctx, rule.key ?? rule.value, env);
+      }));
+      this.ruleTypes.set(key, setOf(elems));
     } else if (rs.kind === 'object') {
       const keys = unionOf(defs.map((rule) => {
         const env = this.ruleEnv(rule);
@@ -197,7 +243,10 @@ class Checker {
       const values = unionOf(defs.map((rule) => this.definitionType(rule)));
       this.ruleTypes.set(key, dynamicObject(keys, values));
     } else {
-      this.ruleTypes.set(key, unionOf(defs.map((rule) => this.definitionType(rule))));
+      // A complete rule defined as set() alone has type any in OPA, not set[any].
+      const emptySet = defs.length === 1 && defs[0].value?.kind === 'SetTerm'
+        && defs[0].value.items.length === 0;
+      this.ruleTypes.set(key, emptySet ? ANY : unionOf(defs.map((rule) => this.definitionType(rule))));
     }
   }
 

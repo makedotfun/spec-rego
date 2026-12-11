@@ -1,7 +1,6 @@
 // L035-type-check: inferring the type of a term or body. The context carries the error sink
-// (null while signatures are still being computed), the rule/function types known so far and the
-// rule tree. An undefined ref through `data` is deferred to the end of its rule or query: OPA
-// reports the call it stands in first, and the ref after it.
+// (null while signatures are still being computed) and the rule/function types known so far. An
+// undefined ref through `data` is deferred to the end of its rule or query, as OPA reports it.
 
 import { catalogueEntry } from '../../core/catalogue.js';
 import { CODES } from '../../core/errors.js';
@@ -19,9 +18,9 @@ function report(ctx, message, deferred = false) {
 }
 
 function segText(seg) {
-  if (seg.kind === 'Scalar' && typeof seg.value === 'string'
-    && /^[A-Za-z_][A-Za-z0-9_]*$/.test(seg.value)) return `.${seg.value}`;
-  return `[${termText(seg)}]`;
+  const dotted = seg.kind === 'Scalar' && typeof seg.value === 'string'
+    && /^[A-Za-z_][A-Za-z0-9_]*$/.test(seg.value);
+  return dotted ? `.${seg.value}` : `[${termText(seg)}]`;
 }
 
 function termText(node) {
@@ -76,23 +75,51 @@ function indexObject(ctx, type, seg, node, isData) {
 /** The type of `type[seg]`; `node` is the whole ref, for an undefined-ref message. */
 export function indexType(ctx, type, seg, node, isData) {
   if (isAny(type)) return ANY;
-  if (isUnion(type)) return unionOf(type.of.map((m) => indexType(ctx, m, seg, node, isData)));
+  if (isUnion(type)) {
+    const ok = [];
+    for (const m of type.of) {
+      const [savedErrors, savedDeferred] = [ctx.errors, ctx.deferred];
+      ctx.errors = [];
+      ctx.deferred = [];
+      const out = indexType(ctx, m, seg, node, isData);
+      if (ctx.errors.length === 0 && ctx.deferred.length === 0) ok.push(out);
+      [ctx.errors, ctx.deferred] = [savedErrors, savedDeferred];
+    }
+    return ok.length > 0 ? unionOf(ok) : undefinedRef(ctx, node, isData);
+  }
   if (type.kind === 'array') return indexArray(ctx, type, seg, node, isData);
   if (type.kind === 'object') return indexObject(ctx, type, seg, node, isData);
-  if (type.kind === 'set') return type.of;
+  if (type.kind === 'set') {
+    if (seg.kind === 'Scalar') {
+      const segKind = typeName(seg.value);
+      const members = isUnion(type.of) ? type.of.of : [type.of];
+      if (!members.some((m) => isAny(m) || m.kind === segKind)) return undefinedRef(ctx, node, isData);
+    }
+    return type.of;
+  }
   return undefinedRef(ctx, node, isData);
 }
 
 /** Give the variables of pattern `term` the parts of `type` they stand for, in `env`. */
-export function bindPattern(term, type, env) {
+export function bindPattern(term, type, env, overwrite = false) {
   if (term.kind === 'Var') {
-    if (!env.has(term.name) || isAny(env.get(term.name))) env.set(term.name, type);
+    if (overwrite || !env.has(term.name) || isAny(env.get(term.name))) env.set(term.name, type);
   } else if (term.kind === 'ArrayTerm') {
     term.items.forEach((item, i) => bindPattern(item, indexType(SILENT, type,
-      { kind: 'Scalar', value: { text: String(i) } }, term, false), env));
+      { kind: 'Scalar', value: { text: String(i) } }, term, false), env, overwrite));
   } else if (term.kind === 'ObjectTerm') {
-    for (const [key, value] of term.entries) bindPattern(value, indexType(SILENT, type, key, term, false), env);
+    for (const [key, value] of term.entries) bindPattern(value, indexType(SILENT, type, key, term, false), env, overwrite);
   }
+}
+
+// The type of a key iterating `domain`: an array's index, a set's element, an object's key.
+function keyTypeOf(domain) {
+  if (isAny(domain)) return ANY;
+  if (isUnion(domain)) return unionOf(domain.of.map(keyTypeOf));
+  if (domain.kind === 'array') return scalar('number');
+  if (domain.kind === 'set') return domain.of;
+  if (domain.kind === 'object') return domain.dynamic !== null ? domain.dynamic.key : scalar('string');
+  return ANY;
 }
 
 const SILENT = { errors: null, deferred: [] };
@@ -123,7 +150,7 @@ function checkArgs(ctx, name, have, want) {
 function inferSpecial(ctx, node, env, name) {
   const [a, b] = node.args;
   if (name === 'assign') {
-    bindPattern(a, inferTerm(ctx, b, env), env);
+    bindPattern(a, inferTerm(ctx, b, env), env, true);
     return BOOLEAN;
   }
   if (name === 'eq') {
@@ -136,12 +163,8 @@ function inferSpecial(ctx, node, env, name) {
   // internal.member_2 / member_3: the value (and key) take the domain's element types.
   const domain = inferTerm(ctx, node.args[node.args.length - 1], env);
   const value = node.args[node.args.length - 2];
-  bindPattern(value, indexType(SILENT, domain, { kind: 'Var', name: '_' }, node, false), env);
-  if (node.args.length === 3) {
-    const keyType = domain.kind === 'object' && domain.dynamic !== null
-      ? domain.dynamic.key : scalar('number');
-    bindPattern(node.args[0], isAny(domain) ? ANY : keyType, env);
-  }
+  bindPattern(value, indexType(SILENT, domain, { kind: 'Var', name: '_' }, node, false), env, true);
+  if (node.args.length === 3) bindPattern(node.args[0], keyTypeOf(domain), env, true);
   return BOOLEAN;
 }
 
@@ -163,9 +186,20 @@ function inferCall(ctx, node, env) {
   const name = entry !== undefined ? target.name : ctx.pathName(target.path);
   const have = node.args.slice(0, arity).map((arg) => inferTerm(ctx, arg, env));
   if (node.args.length >= arity) checkArgs(ctx, name, have, want);
+  // A variable inside a composite literal argument widens to any for what follows, as in OPA.
+  const widen = (term, nested) => {
+    if (!term || typeof term !== 'object') return;
+    if (nested && term.kind === 'Var' && env.has(term.name)) env.set(term.name, ANY);
+    const inner = nested || ['ArrayTerm', 'SetTerm', 'ObjectTerm'].includes(term.kind);
+    for (const value of Object.values(term)) {
+      if (Array.isArray(value)) for (const item of value) widen(item, inner);
+      else if (value !== null && typeof value === 'object' && value.kind !== undefined) widen(value, inner);
+    }
+  };
+  for (const arg of node.args.slice(0, arity)) widen(arg, false);
   const out = node.args[arity];
   if (out !== undefined) {
-    if (out.kind === 'Var' || out.kind === 'ArrayTerm' || out.kind === 'ObjectTerm') {
+    if (out.kind === 'Var' || out.kind === 'ArrayTerm' || out.kind === 'ObjectTerm' || out.kind === 'SetTerm') {
       bindPattern(out, result, env);
     } else if (!subtype(result, inferTerm(ctx, out, env))) {
       report(ctx, `${name}: invalid argument(s)`);
@@ -175,8 +209,29 @@ function inferCall(ctx, node, env) {
   return result;
 }
 
+function shadowedNames(node, out) {
+  if (!node || typeof node !== 'object') return;
+  if (['ArrayCompr', 'SetCompr', 'ObjectCompr'].includes(node.kind)) return;
+  if (node.kind === 'Call' && node.target?.name === 'assign') {
+    const grab = (t) => {
+      if (t?.kind === 'Var') out.add(t.name);
+      else if (t?.kind === 'ArrayTerm' || t?.kind === 'SetTerm') t.items.forEach(grab);
+      else if (t?.kind === 'ObjectTerm') t.entries.forEach(([, val]) => grab(val));
+    };
+    grab(node.args[0]);
+  }
+  if (node.kind === 'Some') for (const v of node.vars) out.add(v.name);
+  for (const value of Object.values(node)) {
+    if (Array.isArray(value)) for (const item of value) shadowedNames(item, out);
+    else if (value !== null && typeof value === 'object' && value.kind !== undefined) shadowedNames(value, out);
+  }
+}
+
 function inferCompr(ctx, node, env) {
   const inner = new Map(env);
+  const shadowed = new Set();
+  shadowedNames(node.body, shadowed);
+  for (const name of shadowed) inner.delete(name);
   inferBody(ctx, node.body, inner);
   if (node.kind === 'ArrayCompr') return arrayOf(inferTerm(ctx, node.term, inner));
   if (node.kind === 'SetCompr') return setOf(inferTerm(ctx, node.term, inner));
@@ -202,10 +257,10 @@ export function inferTerm(ctx, node, env) {
     default: return ANY;
   }
 }
-
 function inferObject(ctx, node, env) {
   const fields = [];
   let dynamic = null;
+
   for (const [key, value] of node.entries) {
     const valueType = inferTerm(ctx, value, env);
     if (key.kind === 'Scalar' && typeof key.value === 'string') {
@@ -219,14 +274,13 @@ function inferObject(ctx, node, env) {
   }
   return { kind: 'object', static: fields.length > 0 ? fields : null, dynamic };
 }
-
 function inferLiteral(ctx, lit, env) {
   switch (lit.kind) {
     case 'Expr': inferTerm(ctx, lit.term, env); break;
     case 'SomeIn': {
       const domain = inferTerm(ctx, lit.domain, env);
-      bindPattern(lit.value, indexType(SILENT, domain, { kind: 'Var', name: '_' }, lit.domain, false), env);
-      if (lit.key) bindPattern(lit.key, scalar('number'), env);
+      bindPattern(lit.value, indexType(SILENT, domain, { kind: 'Var', name: '_' }, lit.domain, false), env, true);
+      if (lit.key) bindPattern(lit.key, keyTypeOf(domain), env, true);
       break;
     }
     case 'Every': inferTerm(ctx, lit.domain, env); break;

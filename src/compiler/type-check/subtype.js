@@ -50,8 +50,12 @@ function objectSubtype(have, want) {
   if (want.static !== null) {
     for (const field of want.static) {
       const own = have.static?.find((f) => f.key === field.key);
-      const value = own !== undefined ? own.value : have.dynamic?.value;
-      if (value === undefined || !subtype(value, field.value)) return false;
+      if (own !== undefined) {
+        if (!subtype(own.value, field.value)) return false;
+      } else if (have.dynamic !== null) {
+        if (!subtype(have.dynamic.value, field.value)) return false;
+      } else if (want.dynamic === null) return false;
+      // else the field is one an options object may omit (json.marshal_with_options {}).
     }
     if (want.dynamic === null) return true;
   }
