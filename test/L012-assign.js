@@ -47,15 +47,17 @@ test('the local is used after it is declared', () => {
 test('a query may declare input and data', () => {
   assert.equal(run('input := 1; input'), '[{"bindings":{"input":1},"expressions":[{"text":"input := 1","value":true},{"text":"input","value":1}]}]');
   assert.equal(run('data := "d"; data'), '[{"bindings":{"data":"d"},"expressions":[{"text":"data := \\"d\\"","value":true},{"text":"data","value":"d"}]}]');
-  assert.equal(run('x := input.s; input := 2; input'), '[{"bindings":{"input":2,"x":"x"},"expressions":[{"text":"x := input.s","value":true},{"text":"input := 2","value":true},{"text":"input","value":2}]}]');
+  // A use of the name above its `:=` is OPA's referenced-above refusal (L035's stage).
+  compileError('x := input.s; input := 2; input', 'var input referenced above');
   assert.equal(run('input := 1; input.a'), '[]');
 });
 
 test('a module\'s rule may not', () => {
   compileError('1', 'variables must not shadow input (use a different variable name)', ['package t\np if { input := 1 }']);
   compileError('1', 'variables must not shadow data (use a different variable name)', ['package t\np := x if { x := 1; data := 2 }']);
-  // OPA looks for it in an earlier stage than the other errors of an assignment, wherever it stands.
-  compileError('1', 'variables must not shadow input (use a different variable name)', ['package t\np if { 1 := 1; input := 2 }']);
+  // OPA reports the locals stage's refusals in source order (L035's stage): the
+  // cannot-assign standing before the shadowing is reported first.
+  compileError('1', 'cannot assign to number', ['package t\np if { 1 := 1; input := 2 }']);
   compileError('1', 'cannot assign to number', ['package t\np if { 1 := 1; x := 2 }']);
 });
 
