@@ -3,7 +3,7 @@
 // `refinePattern` unifies each var with the matching part (a call argument against its declared type).
 
 import { isNumber, isString } from '../../core/value.js';
-import { ANY, unionOf, unify } from './unify.js';
+import { ANY, isAny, unionOf } from './unify.js';
 
 /** Bind the pattern `pattern` to the type `t` in `env`, refining each var to the matching part of `t`. */
 export function bindPattern(pattern, t, env) {
@@ -34,13 +34,17 @@ export function bindPattern(pattern, t, env) {
   }
 }
 
-/** Refine the pattern `pattern` to the type `t` in `env`, unifying each var with the matching part of `t`. */
+/** Refine the pattern `pattern` to the type `t` in `env`, unifying each var with the matching part of `t`.
+ * A var already bound to a type keeps it: a use checks compatibility against the type its definition gave
+ * it (a union stays a union), it does not narrow it — OPA accepts a var used under two members of its
+ * union (`x + 1` then `count(x)` with x a number|string), so narrowing it to the first use's member would
+ * falsely reject the second. Only a var still `any` (unbound, its type being inferred from its uses) takes
+ * the refined type. */
 export function refinePattern(pattern, t, env) {
   switch (pattern.kind) {
     case 'Var': {
       const old = env.get(pattern.name) ?? ANY;
-      const u = unify(old, t);
-      if (u !== null) env.set(pattern.name, u);
+      if (isAny(old)) env.set(pattern.name, t);
       return;
     }
     case 'ArrayTerm':

@@ -29,7 +29,8 @@ function checkArgList(argTypes, args, wants, label, env, ctx) {
   return true;
 }
 
-/** Check the output argument `out` against `result`, binding it; false on failure. */
+/** Check the output argument `out` against `result`, binding it; false on failure. An output var already
+ * bound keeps its type (see refinePattern): only an unbound one takes the result type. */
 function checkOutput(out, result, label, env, ctx) {
   const outType = inferTerm(out, env, ctx);
   const u = checkArg(outType, result);
@@ -37,19 +38,20 @@ function checkOutput(out, result, label, env, ctx) {
     ctx.errors.push({ code: CODES.type, message: `${label}: invalid argument(s)` });
     return false;
   }
-  bindPattern(out, u, env);
+  refinePattern(out, u, env);
   return true;
 }
 
-/** `eq` / `equal`: the operands must unify, and both bind to the unified type. */
+/** `eq` / `equal`: the operands must unify, and both bind to the unified type. A var already bound keeps
+ * its type (see refinePattern): only an unbound one takes the unified type. */
 function checkEq(argTypes, args, env, ctx) {
   const u = unify(argTypes[0], argTypes[1]);
   if (u === null) {
     ctx.errors.push({ code: CODES.type, message: 'match error' });
     return false;
   }
-  bindPattern(args[0], u, env);
-  bindPattern(args[1], u, env);
+  refinePattern(args[0], u, env);
+  refinePattern(args[1], u, env);
   return true;
 }
 

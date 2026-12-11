@@ -127,7 +127,9 @@ function indexType(t, v, segType, ctx, refText) {
   return ANY;
 }
 
-/** The type of the ref `ref` in `env`, walking the rule tree for ground `data.*` prefixes. */
+/** The type of the ref `ref` in `env`, walking the rule tree for ground `data.*` prefixes. A ref whose
+ * head is not a var (a literal container, a call result) is indexed from the head term's own type: OPA
+ * reports an undefined ref for `[1, 2][5]` or `count([1, 2])[0]`, so the checker must too. */
 export function inferRef(ref, env, ctx) {
   const text = refTextOf(ref);
   let type = ANY;
@@ -135,6 +137,8 @@ export function inferRef(ref, env, ctx) {
   let path = [];
   if (ref.head.kind === 'Var' && ref.head.name !== 'data' && ref.head.name !== 'input') {
     type = env.get(ref.head.name) ?? ANY;
+  } else if (ref.head.kind !== 'Var') {
+    type = inferTerm(ref.head, env, ctx);
   }
   for (const seg of ref.path) {
     const segType = inferTerm(seg, env, ctx);
