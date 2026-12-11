@@ -5,10 +5,13 @@
 // variable) gives the term each combination. Set and object terms evaluate in term order (DESIGN.md "Where OPA
 // v1.23.0 decides"): elements and entries run in compare() order of their terms, scalars before variables and refs,
 // so of equal elements the one that sorts first stands, and an object keeps the first key's spelling with the last
-// value in that order. A set keeps one of each equal element, composite elements included. The core evaluates
-// collection terms itself, so this leaf's
+// value in that order. A set keeps one of each equal element, composite elements included. Equal terms are one
+// element (or one entry, keeping the first key and the last value) before anything runs, so a dropped duplicate's
+// value is never evaluated. A builtin error in an element is set aside and the element is undefined, as a call
+// captured before the term would be. The core evaluates collection terms itself, so this leaf's
 // evaluators stand in front of it (core/eval.js intercept).
 
+import { CODES, RegoError } from '../core/errors.js';
 import { evaluate, intercept } from '../core/eval.js';
 import { defineNode, defineSyntax, syntaxOf } from '../core/registry.js';
 import { arrayOf, compare, compareStrings, objectOf, setOf } from '../core/value.js';
@@ -74,19 +77,67 @@ function parseEmptySet(p, open) {
   return { kind: 'SetTerm', text: p.text(open), items: [] };
 }
 
-// Each combination of the terms' values, in order, with the env that bound whatever they bound.
-function* combinations(terms, env, at = 0, acc = []) {
-  if (at === terms.length) {
-    yield [acc, env];
-    return;
-  }
-  for (const [value, next] of evaluate(terms[at], env)) {
-    yield* combinations(terms, next, at + 1, [...acc, value]);
+// A term's values, with a builtin error set aside (the term is then undefined) rather than thrown: OPA captures
+// a call or a ref in an element before the term itself, so its error is the call's, strict or not. Every other
+// error (a conflict, a stub) passes straight through.
+function* elementValues(term, env) {
+  try {
+    yield* evaluate(term, env);
+  } catch (err) {
+    const builtin = err instanceof RegoError
+      && (err.code === CODES.evalType || err.code === CODES.evalBuiltin);
+    if (!builtin) throw err;
+    if (!env.ctx.builtinErrors.includes(err)) env.ctx.builtinErrors.push(err);
   }
 }
 
-// The rank of a term kind in term order: scalars (by value), then variables, refs, arrays, objects, sets, calls.
-const RANK = { Scalar: 0, Var: 1, Ref: 2, ArrayTerm: 3, ObjectTerm: 4, SetTerm: 5, Call: 6 };
+// When a term's captures run: OPA captures every call in an element before any ref or comprehension there, and
+// the rest (scalars, variables, composites of them) is only plugged in afterwards, so a call's error surfaces
+// before a ref's undefined and a ref binds a variable a plain element then reads.
+function captureStage(term) {
+  let stage = 3;
+  const walk = (node) => {
+    if (stage === 1 || node === null || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    if (node.kind === 'Call' || node.kind === 'Template') stage = 1;
+    else if (node.kind?.endsWith('Compr')) stage = Math.min(stage, 2);
+    else {
+      if (node.kind === 'Ref') stage = Math.min(stage, 2);
+      Object.values(node).forEach(walk);
+    }
+  };
+  walk(term);
+  return stage;
+}
+
+// Each combination of the terms' values, with the env that bound whatever they bound. The terms run in capture
+// order; the values come back in the terms' own order, which is the order they are inserted in.
+function* combinations(terms, env) {
+  const order = terms
+    .map((term, at) => [captureStage(term), at])
+    .sort((a, b) => a[0] - b[0] || a[1] - b[1])
+    .map(([, at]) => at);
+  function* run(at, current, acc) {
+    if (at === order.length) {
+      yield [acc, current];
+      return;
+    }
+    for (const [value, next] of elementValues(terms[order[at]], current)) {
+      const filled = [...acc];
+      filled[order[at]] = value;
+      yield* run(at + 1, next, filled);
+    }
+  }
+  yield* run(0, env, []);
+}
+
+// The rank of a term kind in term order. OPA captures a call in an element into a local before it captures a ref
+// there, and a variable of the body is already a local, so the order is scalars (by value), variables, calls,
+// refs, then arrays, objects and sets: of `{data.b, count([1, 2])}` with data.b = 2.0 the call's 2 stands.
+const RANK = { Scalar: 0, Var: 1, Call: 2, Ref: 3, ArrayTerm: 4, ObjectTerm: 5, SetTerm: 6 };
 
 function compareSeq(a, b) {
   const len = Math.min(a.length, b.length);
@@ -143,11 +194,18 @@ function* evalArray(term, env) {
 }
 
 function* evalSet(term, env) {
-  for (const [items, next] of combinations(inTermOrder(term.items), env)) yield [setOf(items), next];
+  const items = term.items.filter((item, at) => term.items.findIndex((x) => termCompare(x, item) === 0) === at);
+  for (const [values, next] of combinations(inTermOrder(items), env)) yield [setOf(values), next];
 }
 
 function* evalObject(term, env) {
-  const entries = entriesInTermOrder(term.entries);
+  const deduped = [];
+  for (const [key, value] of term.entries) {
+    const at = deduped.findIndex(([k]) => termCompare(k, key) === 0);
+    if (at === -1) deduped.push([key, value]);
+    else deduped[at] = [deduped[at][0], value];
+  }
+  const entries = entriesInTermOrder(deduped);
   const flat = entries.flatMap(([key, value]) => [key, value]);
   for (const [values, next] of combinations(flat, env)) {
     const pairs = entries.map((_, i) => [values[2 * i], values[2 * i + 1]]);

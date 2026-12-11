@@ -47,3 +47,27 @@ test('set and object terms evaluate in term order: the element that sorts first 
   assert.deepEqual(bindings('x := 1; y := {x: "a", 1.0: "b"}'), [{ x: 1, y: { '1.0': 'a' } }]);
   assert.deepEqual(bindings('y := {data.a[0]: "a", 10.0: "b"}'), [{ y: { '10.0': 'a' } }]);
 });
+
+test('a call in an element stands before a ref there', () => {
+  const data = { data: '{"b":2.0}' };
+  assert.deepEqual(bindings('x := {data.b, count([1, 2])}', data), [{ x: [2] }]);
+  assert.deepEqual(bindings('x := {data.b: "a", count([1, 2]): "b"}', data), [{ x: { 2: 'a' } }]);
+  assert.deepEqual(bindings('x := {[count([1, 2])], [data.b]}', data), [{ x: [[2]] }]);
+  assert.deepEqual(bindings('y := 2.0; x := {count([1, 2]): "a", y: "b"}'), [{ x: { '2.0': 'a' }, y: 2.0 }]);
+});
+
+test('equal terms are one element or entry before anything runs', () => {
+  assert.deepEqual(bindings('x := {1.0: input.zzz, 1: 2}'), [{ x: { '1.0': 2 } }]);
+  assert.deepEqual(bindings('x := {1: 2, 1.0: input.zzz}'), []);
+  assert.deepEqual(bindings('x := {data.b: input.zzz, data.b: 2}', { data: '{"b":2.0}' }), [{ x: { '2.0': 2 } }]);
+  assert.equal(bindings('x := {data.a[_], data.a[_]}').length, 4);
+});
+
+test('a builtin error in an element is set aside; strict, it is the answer', () => {
+  assert.deepEqual(bindings('x := {input.zzz, 1/0}'), []);
+  assert.deepEqual(bindings('x := [1/0]'), []);
+  assert.throws(
+    () => run('x := {input.zzz, 1/0}', { strict: true }),
+    (err) => err.code === 'eval_builtin_error',
+  );
+});
