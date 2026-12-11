@@ -23,13 +23,15 @@ import { addF, divF, mulF, prec64Of, subF, textOfF } from './arith/float.js';
 
 for (const name of ['plus', 'minus', 'mul', 'div', 'rem']) SIMPLE_BUILTINS.delete(name);
 
-// The exact bigint of an integer-valued number, or null past a million digits (no case reaches it;
-// the 64-bit path then answers, as it does for any other operand pair).
+// The exact bigint of an integer-valued number, or null past ten million digits (no case reaches it;
+// the 64-bit path then answers, as it does for any other operand pair). The cap keeps an operand
+// arriving with a huge exponent (1e1000000 through input or data) on the exact path OPA takes,
+// instead of falling back to the 64-bit path and printing its shortest float text.
 function intOf(n) {
   const d = decimalOf(n);
   if (d.sign === 0) return 0n;
   const t = d.exp - BigInt(d.digits.length);
-  if (t < 0n || d.exp > 1000000n) return null;
+  if (t < 0n || d.exp > 10000000n) return null;
   return BigInt(d.sign) * BigInt(d.digits) * 10n ** t;
 }
 
