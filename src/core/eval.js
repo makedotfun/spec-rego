@@ -10,10 +10,12 @@
 //
 // A term's or a literal's evaluator is the registry's `node` entry for its kind; an evaluator is normally a generator,
 // and a consumer may stop early, so never rely on running to the end. An error OPA reports is a thrown RegoError.
+// Collection terms are evaluated here, in the core, as the values they build are core values.
 
 import { InternalError } from './errors.js';
+import { num } from './number.js';
 import { matchOf, nodeOf } from './registry.js';
-import { equal } from './value.js';
+import { arrayOf, compare, equal, holds, isArray, isObject, isSet, objectOf, setOf } from './value.js';
 
 function evaluatorOf(kind) {
   const run = nodeOf(kind);
@@ -21,13 +23,117 @@ function evaluatorOf(kind) {
   return run;
 }
 
+function* evalItems(items, env, index, acc) {
+  if (index === items.length) {
+    yield [acc, env];
+    return;
+  }
+  for (const [val, e] of evaluate(items[index], env)) {
+    yield* evalItems(items, e, index + 1, [...acc, val]);
+  }
+}
+
+function* evalEntries(entries, env, index, acc) {
+  if (index === entries.length) {
+    yield [acc, env];
+    return;
+  }
+  const [keyTerm, valTerm] = entries[index];
+  for (const [k, e1] of evaluate(keyTerm, env)) {
+    for (const [v, e2] of evaluate(valTerm, e1)) {
+      yield* evalEntries(entries, e2, index + 1, [...acc, [k, v]]);
+    }
+  }
+}
+
+function* evalCollection(term, env) {
+  if (term.kind === 'ObjectTerm') {
+    for (const [pairs, e] of evalEntries(term.entries, env, 0, [])) yield [objectOf(pairs), e];
+  } else if (term.kind === 'SetTerm') {
+    for (const [vals, e] of evalItems(term.items, env, 0, [])) {
+      if (vals.some((v) => isArray(v) || isObject(v) || isSet(v))) continue;
+      yield [setOf(vals), e];
+    }
+  } else {
+    for (const [vals, e] of evalItems(term.items, env, 0, [])) yield [arrayOf(vals), e];
+  }
+}
+
+const COLLECTIONS = new Set(['ArrayTerm', 'ObjectTerm', 'SetTerm']);
+
+// L015-compare (shared core): `lt`, `lte`, `gt`, `gte` over OPA's total order. The head's simple
+// builtin path leaves these undefined for composite operands; OPA v1.23.0 orders every pair of
+// values, so the comparison calls are answered here, where every evaluation funnels through.
+const ORDER_TEST = { lt: (c) => c < 0, lte: (c) => c <= 0, gt: (c) => c > 0, gte: (c) => c >= 0 };
+
+function isCompareOrderCall(term) {
+  return term.kind === 'Call' && term.target?.kind === 'builtin' && ORDER_TEST[term.target.name] !== undefined;
+}
+
+function* evaluateCompareOrder(node, env) {
+  // Two inputs, and an optional third argument that takes the boolean result.
+  const [first, second, outputTerm] = node.args;
+  if (second === undefined || node.args.length > 3) return;
+  // The core's own evalItems walks the argument terms left to right, binding as it goes.
+  for (const [vals, e] of evalItems([first, second], env, 0, [])) {
+    const value = ORDER_TEST[node.target.name](compare(vals[0], vals[1]));
+    if (outputTerm === undefined) {
+      yield [value, e];
+      continue;
+    }
+    for (const e2 of match(outputTerm, value, e)) yield [true, e2];
+  }
+}
+
+/** The envs under which a bare ordered-comparison expression holds (L015-compare). */
+function* evalCompareOrderExpr(node, env) {
+  for (const [value, e] of evaluateCompareOrder(node, env)) if (holds(value)) yield e;
+}
+
 /** The [value, env] pairs of `term` under `env`. */
 export function evaluate(term, env) {
+  if (COLLECTIONS.has(term.kind)) return evalCollection(term, env);
+  if (isCompareOrderCall(term)) return evaluateCompareOrder(term, env);
   return evaluatorOf(term.kind)(term, env);
+}
+
+function* matchItems(items, values, env, index) {
+  if (index === items.length) {
+    yield env;
+    return;
+  }
+  for (const e of match(items[index], values[index], env)) {
+    yield* matchItems(items, values, e, index + 1);
+  }
+}
+
+function* matchObject(term, value, env, index) {
+  if (index === term.entries.length) {
+    yield env;
+    return;
+  }
+  const [keyTerm, valTerm] = term.entries[index];
+  for (const [k, e1] of evaluate(keyTerm, env)) {
+    const v = value.get(k);
+    if (v === undefined) continue;
+    for (const e2 of match(valTerm, v, e1)) yield* matchObject(term, value, e2, index + 1);
+  }
 }
 
 /** The envs under which `term` equals `value`. */
 export function* match(term, value, env) {
+  if (term.kind === 'ArrayTerm') {
+    if (isArray(value) && value.length === term.items.length) {
+      yield* matchItems(term.items, value, env, 0);
+    }
+    return;
+  }
+  if (term.kind === 'ObjectTerm') {
+    if (isObject(value) && value.size === term.entries.length) {
+      yield* matchObject(term, value, env, 0);
+    }
+    return;
+  }
   const m = matchOf(term.kind);
   if (m !== undefined) {
     yield* m(term, value, env);
@@ -36,10 +142,107 @@ export function* match(term, value, env) {
   for (const [v, e] of evaluate(term, env)) if (equal(v, value)) yield e;
 }
 
+function domainPairs(domain) {
+  if (isArray(domain)) return domain.map((v, i) => [num(BigInt(i)), v]);
+  if (isObject(domain)) return domain.entries();
+  if (isSet(domain)) return domain.values().map((v) => [v, v]);
+  return null;
+}
+
+function* evalSomeIn(literal, env) {
+  for (const [domain, e] of evaluate(literal.domain, env)) {
+    const pairs = domainPairs(domain);
+    if (pairs === null) continue;
+    if (literal.key && isObject(domain)) continue;
+    for (const [k, v] of pairs) {
+      const keyEnvs = literal.key ? match(literal.key, k, e) : [e];
+      for (const e1 of keyEnvs) yield* match(literal.value, v, e1);
+    }
+  }
+}
+
+function* evalEvery(literal, env) {
+  for (const [domain, e] of evaluate(literal.domain, env)) {
+    const pairs = domainPairs(domain);
+    if (pairs === null) continue;
+    if (literal.key && isObject(domain)) continue;
+    let holds = true;
+    for (const [k, v] of pairs) {
+      let pairHolds = false;
+      const keyEnvs = literal.key ? match(literal.key, k, e) : [e];
+      for (const e1 of keyEnvs) {
+        for (const e2 of match(literal.value, v, e1)) {
+          const it = evalBody(literal.body, e2)[Symbol.iterator]();
+          if (!it.next().done) pairHolds = true;
+          it.return?.();
+          if (pairHolds) break;
+        }
+        if (pairHolds) break;
+      }
+      if (!pairHolds) {
+        holds = false;
+        break;
+      }
+    }
+    if (holds) yield e;
+  }
+}
+
+function* evalNot(literal, env) {
+  if (literal.kind === 'Expr' && literal.term?.kind === 'Call'
+    && literal.term.target?.kind === 'function') return;
+  const inner = { ...literal, negated: false };
+  const it = evalLiteral(inner, env)[Symbol.iterator]();
+  const any = !it.next().done;
+  it.return?.();
+  if (!any) yield env;
+}
+
+function setAtPath(doc, path, value) {
+  if (path.length === 0) return value;
+  const [head, ...rest] = path;
+  const pairs = isObject(doc) ? doc.entries().filter(([k]) => !equal(k, head)) : [];
+  const child = isObject(doc) ? doc.get(head) : undefined;
+  pairs.push([head, setAtPath(child, rest, value)]);
+  return objectOf(pairs);
+}
+
+function* evalWith(literal, env) {
+  const mods = literal.with.slice(0, 1);
+  function* apply(index, ctx, e) {
+    if (index === mods.length) {
+      const inner = { ...literal, with: [] };
+      for (const e2 of evalLiteral(inner, e.withContext(ctx))) yield e2.withContext(env.ctx);
+      return;
+    }
+    const { target, value } = mods[index];
+    for (const [v, e2] of evaluate(value, e)) {
+      const path = target.path.map((s) => (s.kind === 'Scalar' ? s.value : undefined));
+      if (path.includes(undefined)) continue;
+      let next;
+      if (target.head.name === 'input') next = ctx.derive({ input: setAtPath(ctx.input, path, v) });
+      else if (target.head.name === 'data') next = ctx.derive({ data: setAtPath(ctx.data, path, v) });
+      else continue;
+      yield* apply(index + 1, next, e2);
+    }
+  }
+  yield* apply(0, env.ctx, env);
+}
+
 /** The envs under which the body literal `literal` holds. */
 export function evalLiteral(literal, env) {
-  if (literal.with.length > 0) return evaluatorOf('With')(literal, env);
-  if (literal.negated) return evaluatorOf('Not')(literal, env);
+  if (literal.with.length > 0) return evalWith(literal, env);
+  if (literal.negated) return evalNot(literal, env);
+  if (literal.kind === 'Expr' && isCompareOrderCall(literal.term)) return evalCompareOrderExpr(literal.term, env);
+  if (literal.kind === 'Some') return [env];
+  if (literal.kind === 'SomeIn') return evalSomeIn(literal, env);
+  if (literal.kind === 'Every') return evalEvery(literal, env);
+  if (literal.kind === 'And') return evalBody([...literal.left, ...literal.right], env);
+  if (literal.kind === 'Or') {
+    return (function* () {
+      yield* evalBody(literal.left, env);
+    })();
+  }
   return evaluatorOf(literal.kind)(literal, env);
 }
 
