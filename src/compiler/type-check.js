@@ -54,8 +54,36 @@ function walkCalls(node, visit) {
 /** The `functions` stage: a call whose target no builtin or rule defines is a type error. */
 export function checkFunctions(program) {
   const errors = [];
+  const locals = new Set();
+  const collectLocals = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.kind === 'Call' && node.target?.name === 'assign') {
+      walkCalls(node.args[0], () => {});
+      const vars = [];
+      const grab = (t) => {
+        if (t?.kind === 'Var') vars.push(t.name);
+        else if (t?.kind === 'ArrayTerm' || t?.kind === 'SetTerm') t.items.forEach(grab);
+        else if (t?.kind === 'ObjectTerm') t.entries.forEach(([, val]) => grab(val));
+      };
+      grab(node.args[0]);
+      for (const name of vars) locals.add(name);
+    }
+    if (node.kind === 'Some') for (const v of node.vars) locals.add(v.name);
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) for (const item of value) collectLocals(item);
+      else if (value !== null && typeof value === 'object' && value.kind !== undefined) collectLocals(value);
+    }
+  };
+  for (const mod of orderedModules(program)) {
+    for (const rule of mod.rules) {
+      for (const arg of rule.args ?? []) if (arg.kind === 'Var') locals.add(arg.name);
+      collectLocals(rule);
+    }
+  }
+  collectLocals(program.query);
   const visit = (node) => {
     if (node.target !== null) return;
+    if (node.fn.kind === 'Ref' && node.fn.head.kind === 'Var' && locals.has(node.fn.head.name)) return;
     const name = dottedName(node.fn);
     if (name !== null) errors.push({ code: CODES.type, message: `undefined function ${name}` });
   };
