@@ -5,6 +5,10 @@ import { parseCallArgs, parseRefSuffixes } from './expr.js';
 
 const LOGIC_SET = new Set(LOGIC_KEYWORDS);
 
+// A keyword immediately followed by an attached '.' (e.g. `else.foo`) heads a
+// ref rule, not the keyword construct; guards below let it fall through.
+const dotAfter = (p) => p.peek(1).value === '.' && p.peek(1).start === p.peek().end;
+
 function parsePackage(p) {
   const kw = p.expect('package');
   const first = p.peek();
@@ -95,7 +99,7 @@ function classifyRule(ref, args, hasContains) {
 }
 
 function parseRuleBody(p) {
-  if (!p.accept('if')) {
+  if (!(p.at('if') && !dotAfter(p) && p.next())) {
     if (p.at('{')) p.fail('rule body requires "if" keyword in Rego v1');
     return { body: [], hasBody: false };
   }
@@ -104,7 +108,7 @@ function parseRuleBody(p) {
 }
 
 function parseElseChain(p, baseRule, moduleIndex) {
-  if (!p.at('else')) return null;
+  if (!p.at('else') || dotAfter(p)) return null;
   const start = p.next();
   let assign = false;
   let value = null;
@@ -163,7 +167,7 @@ function parseDefaultRule(p, start, moduleIndex) {
   } else if (p.accept('=')) {
     value = p.parseTerm(0);
   }
-  if (p.at('if') || p.at('{') || p.at('contains') || p.at('else')) {
+  if ((p.at('if') && !dotAfter(p)) || p.at('{') || p.at('contains') || (p.at('else') && !dotAfter(p))) {
     p.fail('default rule cannot have a body, contains, or else');
   }
   const forbidden = value !== null ? termHasForbidden(value) : null;
@@ -186,7 +190,10 @@ function parseDefaultRule(p, start, moduleIndex) {
 
 function parseRule(p, moduleIndex) {
   const start = p.peek();
-  if (p.accept('default')) return parseDefaultRule(p, start, moduleIndex);
+  if (p.at('default') && !dotAfter(p)) {
+    p.next();
+    return parseDefaultRule(p, start, moduleIndex);
+  }
   const ref = parseRuleHeadRef(p);
   let args = null;
   if (p.at('(') && !p.peek().nl) {
@@ -211,7 +218,7 @@ function parseRule(p, moduleIndex) {
   if (args === null && !hasContains && value === null && !hasBody) {
     p.fail('var cannot be used for rule name');
   }
-  if (p.at('else') && (!hasBody || (classified.kind !== 'complete' && classified.kind !== 'function'))) {
+  if (p.at('else') && !dotAfter(p) && (!hasBody || (classified.kind !== 'complete' && classified.kind !== 'function'))) {
     p.fail(
       classified.kind === 'complete' || classified.kind === 'function'
         ? 'unexpected else keyword'
@@ -242,7 +249,7 @@ export function parseModuleImpl(p, moduleIndex) {
   const imports = [];
   const rules = [];
   while (!p.at('eof')) {
-    if (p.at('import')) imports.push(parseImport(p, p.logic));
+    if (p.at('import') && !dotAfter(p)) imports.push(parseImport(p, p.logic));
     else rules.push(parseRule(p, moduleIndex));
   }
   return {
