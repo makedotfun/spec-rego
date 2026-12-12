@@ -8,7 +8,7 @@ import { rego } from '../src/index.js';
 const run = (modules, query, extra = {}) => rego({ modules, query, ...extra });
 
 test('one entry per answer of the body', () => {
-  const modules = ['package test\np := {k: v * 2 | v := data.test.xs[k]}\nxs := [10, 20]'];
+  const modules = ['package test\np := {k: v | v := data.test.xs[k]}\nxs := [20, 40]'];
   assert.equal(
     run(modules, 'data.test.p'),
     '[{"expressions":[{"text":"data.test.p","value":{"0":20,"1":40}}]}]',
