@@ -5,16 +5,20 @@
 // elements run in source order; a set's elements and an object's entries run in term order (below), so of two
 // equal elements the one that sorts first stands, and an object keeps the first key's spelling with the last
 // value. A ref inside an element binds its variables for the elements after it, and an undefined element makes
-// the whole term undefined.
+// the whole term undefined. A set term holds no two term-equal elements and an object term no two term-equal
+// keys, as OPA's parser builds them: of a repeated set element the first stands, and of a repeated object key
+// the first key stands with the last value, the earlier values never evaluated.
 
 import { evaluate, intercept } from '../core/eval.js';
 import { defineNode, defineSyntax, syntaxOf } from '../core/registry.js';
 import { arrayOf, compare, compareStrings, objectOf, setOf, typeName } from '../core/value.js';
 
-// Term order is the value order extended past the values: a scalar, array, object or set term ranks as the
-// value it builds, then a variable, then a ref, then a call, then anything else (a comprehension, a template).
+// Term order is OPA's ast.Compare order of terms, which is not the value order: scalars first, then a variable,
+// then a ref, and only then an array, object or set term, then a call, then anything else (a comprehension, a
+// template). So `{data.x, [1.0]}` with `data.x` equal to `[1]` is `{[1]}`, the ref sorting before the array
+// term, and `{[data.x], [1.0]}` is `{[1.0]}`, the number sorting before the ref inside the array terms.
 const SCALAR_RANK = { null: 0, boolean: 1, number: 2, string: 3 };
-const TERM_RANK = { ArrayTerm: 4, ObjectTerm: 5, SetTerm: 6, Var: 7, Ref: 8, Call: 9 };
+const TERM_RANK = { Var: 4, Ref: 5, ArrayTerm: 6, ObjectTerm: 7, SetTerm: 8, Call: 9 };
 
 function termRank(term) {
   if (term.kind === 'Scalar') return SCALAR_RANK[typeName(term.value)];
@@ -34,10 +38,30 @@ function sortedTerms(terms) {
   return [...terms].sort(compareTerms);
 }
 
+// A set term's elements with no two term-equal, the first of a repeated element standing.
+function dedupeTerms(terms) {
+  const out = [];
+  for (const term of terms) {
+    if (!out.some((kept) => compareTerms(kept, term) === 0)) out.push(term);
+  }
+  return out;
+}
+
+// An object term's entries with no two term-equal keys: the first key stands, with the last value.
+function dedupeEntries(entries) {
+  const out = [];
+  for (const [key, value] of entries) {
+    const at = out.findIndex(([kept]) => compareTerms(kept, key) === 0);
+    if (at === -1) out.push([key, value]);
+    else out[at] = [out[at][0], value];
+  }
+  return out;
+}
+
 // An object term's entries in key order, each entry its key then its value, as values compare.
 function compareObjectTerms(a, b) {
-  const left = [...a.entries].sort((x, y) => compareTerms(x[0], y[0]));
-  const right = [...b.entries].sort((x, y) => compareTerms(x[0], y[0]));
+  const left = dedupeEntries(a.entries).sort((x, y) => compareTerms(x[0], y[0]));
+  const right = dedupeEntries(b.entries).sort((x, y) => compareTerms(x[0], y[0]));
   const shared = Math.min(left.length, right.length);
   for (let i = 0; i < shared; i += 1) {
     const byKey = compareTerms(left[i][0], right[i][0]);
@@ -56,7 +80,9 @@ function compareTerms(a, b) {
   if (rank !== 0) return Math.sign(rank);
   if (a.kind === 'Scalar') return compare(a.value, b.value);
   if (a.kind === 'ArrayTerm') return compareTermLists(a.items, b.items);
-  if (a.kind === 'SetTerm') return compareTermLists(sortedTerms(a.items), sortedTerms(b.items));
+  if (a.kind === 'SetTerm') {
+    return compareTermLists(sortedTerms(dedupeTerms(a.items)), sortedTerms(dedupeTerms(b.items)));
+  }
   if (a.kind === 'ObjectTerm') return compareObjectTerms(a, b);
   if (a.kind === 'Var') return compareStrings(a.name, b.name);
   if (a.kind === 'Ref') {
@@ -86,11 +112,11 @@ function* evalArray(term, env) {
 }
 
 function* evalSet(term, env) {
-  for (const [values, next] of evalTerms(sortedTerms(term.items), env)) yield [setOf(values), next];
+  for (const [values, next] of evalTerms(sortedTerms(dedupeTerms(term.items)), env)) yield [setOf(values), next];
 }
 
 function* evalObject(term, env) {
-  const entries = [...term.entries].sort((a, b) => compareTerms(a[0], b[0]));
+  const entries = dedupeEntries(term.entries).sort((a, b) => compareTerms(a[0], b[0]));
   const flat = entries.flatMap(([key, value]) => [key, value]);
   for (const [values, next] of evalTerms(flat, env)) {
     const pairs = [];

@@ -21,6 +21,18 @@ test('a set or object evaluates in term order, so the first equal spelling stand
   assert.match(text('{data.x: "a", 1.0: "b"}', '{"x":1}'), /"value":\{"1\.0":"a"\}/);
   assert.match(text('{1.0: "a", 1: "b"}'), /"value":\{"1\.0":"b"\}/);
   assert.match(text('{[data.x], [1.0]}', '{"x":1}'), /"value":\[\[1\.0\]\]/);
+  // A variable and a ref sort before an array, object or set term (OPA's term order, not the value order).
+  assert.match(text('{data.x, [1.0]}', '{"x":[1]}'), /"value":\[\[1\]\]/);
+  assert.match(text('{[1.0], data.x}', '{"x":[1]}'), /"value":\[\[1\]\]/);
+  assert.match(text('{data.x: "a", [1.0]: "b"}', '{"x":[1]}'), /"value":\{"\[1\]":"b"\}/);
+  assert.match(text('x := [1]; {x, [1.0]}'), /"value":\[\[1\]\]/);
+});
+
+test('a repeated term-equal key or element is one, and its earlier value is not evaluated', () => {
+  assert.deepEqual(value('{1: data.missing, 1.0: "b"}'), { 1: 'b' });
+  assert.deepEqual(value('{1.0: data.missing, 1: "b"}'), { '1.0': 'b' });
+  assert.match(text('{{1.0: "y"}, {1: "x", 1.0: "y"}}'), /"value":\[\{"1\.0":"y"\}\]/);
+  assert.match(text('{{1.0}, {1, 1.0}}'), /"value":\[\[1\.0\]\]/);
 });
 
 test('elements bind variables and an undefined element is undefined', () => {
