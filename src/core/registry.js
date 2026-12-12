@@ -52,8 +52,24 @@ export function defineSyntax(table, key, parse) {
   define(table, key, parse);
 }
 
-/** The parse function under `key` in `table`, or undefined. */
-export const syntaxOf = (table, key) => read(table, key);
+/**
+ * The parse function under `key` in `table`, or undefined. A literal headed by a scalar keyword's ref
+ * (`true.foo == 3`) is read as an identifier's literal (core/syntax.js's tokenKey answers `ident` for the
+ * head), and the head token is spelled an identifier for the operand parser, which would otherwise read
+ * the scalar and leave the ref behind. In term position (`x := true.foo`) no literal is asked for, and
+ * OPA refuses the ref there, as the operand parser still does.
+ */
+export function syntaxOf(table, key) {
+  const parse = read(table, key);
+  if (table !== 'literal' || key !== 'ident' || parse === undefined) return parse;
+  return (p, start) => {
+    const scalarHead = start.type === 'keyword'
+      && (start.value === 'true' || start.value === 'false' || start.value === 'null')
+      && p.peek().value === '.' && p.peek().start === start.end;
+    if (scalarHead) start.type = 'ident';
+    return parse(p, start);
+  };
+}
 
 /** Registers the evaluator of AST nodes of `kind`. */
 export const defineNode = (kind, evaluate) => define('node', kind, evaluate);
