@@ -75,6 +75,10 @@ test('a name that already occurred in the body cannot be declared there', () => 
   compileError('some x; x := 1', 'var x declared above');
   compileError('y := x; some x; x = 1', 'var x referenced above');
   compileError('data.t.f(1)', 'arg x redeclared', ['package t\nf(x) := y if { some x; x = 1; y = x }']);
+  // The conflict stands even when the declared local is never used after it.
+  compileError('x := 1; some x', 'var x assigned above');
+  compileError('some x; some x', 'var x declared above');
+  compileError('count(input.a); some count; count = 1', 'var count referenced above');
 });
 
 test('a declared local nothing uses is a compile error', () => {
