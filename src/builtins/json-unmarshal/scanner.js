@@ -34,7 +34,13 @@ const END_TOP = 17;
 
 /** The text as UTF-8 bytes; a lone surrogate encodes as U+FFFD, as a Go string holds no other reading of it. */
 function utf8Bytes(text) {
+  return utf8BytesWithEnds(text).bytes;
+}
+
+/** utf8Bytes, with each byte's end: the code-unit index just after the character it came from. */
+function utf8BytesWithEnds(text) {
   const bytes = [];
+  const ends = [];
   for (let i = 0; i < text.length; i++) {
     let cp = text.codePointAt(i);
     if (cp > 0xffff) i++;
@@ -43,8 +49,9 @@ function utf8Bytes(text) {
     else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
     else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
     else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    while (ends.length < bytes.length) ends.push(i + 1);
   }
-  return bytes;
+  return { bytes, ends };
 }
 
 /** Go's quoteChar: the byte as its error messages quote it. */
@@ -63,14 +70,16 @@ const isHex = (c) => isDigit(c) || (c >= 0x61 && c <= 0x66) || (c >= 0x41 && c <
 const isSpace = (c) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d;
 
 class Scanner {
-  constructor(bytes) {
+  constructor(bytes, firstOnly = false) {
     this.bytes = bytes;
+    this.firstOnly = firstOnly; // a decoder's Decode: the first value ends it, the rest unread
     this.stack = [];
     this.state = BEGIN_VALUE;
     this.hexLeft = 0;
     this.literal = '';
     this.literalAt = 0;
     this.err = null;
+    this.done = false; // firstOnly: a delimiter byte ended the value, itself unconsumed
   }
 
   fail(c, context) {
@@ -193,6 +202,7 @@ class Scanner {
   endValue(c) {
     const top = this.stack[this.stack.length - 1];
     if (top === undefined) {
+      if (this.firstOnly) { this.done = true; return true; }
       if (isSpace(c)) { this.state = END_TOP; return true; }
       return this.fail(c, 'after top-level value');
     }
@@ -266,4 +276,23 @@ export function jsonSyntaxError(text) {
     if (!s.step(c)) return s.err;
   }
   return s.complete() ? null : 'unexpected end of JSON input';
+}
+
+/**
+ * A decoder's Decode of `text`: the first JSON value's text, whatever follows it unread, or the error Go's
+ * decoder reports — a SyntaxError message for a bad value, EOF when no value stands there, unexpected EOF
+ * when the text ends inside one.
+ */
+export function scanFirstValue(text) {
+  const { bytes, ends } = utf8BytesWithEnds(text);
+  const s = new Scanner(bytes, true);
+  let started = false;
+  for (let i = 0; i < bytes.length; i++) {
+    if (!isSpace(bytes[i])) started = true;
+    if (!s.step(bytes[i])) return { error: s.err };
+    if (s.done) return { valueText: text.slice(0, ends[i - 1]) };
+    if (s.stack.length === 0 && s.state === END_VALUE) return { valueText: text.slice(0, ends[i]) };
+  }
+  if (s.complete()) return { valueText: text };
+  return { error: started ? 'unexpected EOF' : 'EOF' };
 }

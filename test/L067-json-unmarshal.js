@@ -32,14 +32,16 @@ test('unmarshal refuses a non-string operand', () => {
 });
 
 test("a bad text earns Go's message", () => {
-  builtinError('', 'json.unmarshal: unexpected end of JSON input');
-  builtinError('{', 'json.unmarshal: unexpected end of JSON input');
+  builtinError('', 'json.unmarshal: EOF');
+  builtinError('  ', 'json.unmarshal: EOF');
+  builtinError('{', 'json.unmarshal: unexpected EOF');
   builtinError('x', "json.unmarshal: invalid character 'x' looking for beginning of value");
   builtinError('[1,]', "json.unmarshal: invalid character ']' looking for beginning of value");
   builtinError('{"a" 1}', "json.unmarshal: invalid character '1' after object key");
   builtinError('{"a":1 "b":2}', 'json.unmarshal: invalid character \'\\"\' after object key:value pair');
   builtinError('[1 2]', "json.unmarshal: invalid character '2' after array element");
-  builtinError('{} {}', "json.unmarshal: invalid character '{' after top-level value");
+  assert.deepEqual(bindings('x := json.unmarshal(input)', '{} {}'), [{ x: {} }]);
+  assert.deepEqual(bindings('x := json.unmarshal(input)', '1 2'), [{ x: 1 }]);
   builtinError('{]', "json.unmarshal: invalid character ']' looking for beginning of object key string");
   builtinError('-x', "json.unmarshal: invalid character 'x' in numeric literal");
   builtinError('1.x', "json.unmarshal: invalid character 'x' after decimal point in numeric literal");
