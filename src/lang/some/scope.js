@@ -149,10 +149,14 @@ class Scope {
       node.args[0] = this.assignTarget(node.args[0]);
       return node;
     }
-    // The called name is a function's, never a reference to a local of that name; a ref through a local
-    // (`x.f(…)`) does reference it.
+    // A called builtin's name is referenced by the call (`count(xs); some count` declares a name already
+    // referenced above), as is a ref through a local (`x.f(…)`); a user function's ref names its document, and
+    // an operator's name is the operator's, not a variable's.
     const { head, path } = node.fn;
-    if (head.kind === 'Var' && path.length > 0 && !isRootName(head.name)) this.reference(head.name);
+    if (head.kind === 'Var' && !isRootName(head.name)
+      && (path.length > 0 || (node.infix === null && node.target?.kind === 'builtin'))) {
+      this.reference(head.name);
+    }
     node.fn.path = path.map((segment) => this.term(segment));
     node.args = node.args.map((arg) => this.term(arg));
     return node;
@@ -234,11 +238,18 @@ class Scope {
     }
   }
 
+  // An argument term: every variable in it is an argument of the rule, a root document's name included.
   argument(term) {
     if (term.kind === 'Var') this.current().set(term.name, 'arg');
-    else if (isRootRef(term)) this.current().set(term.head.name, 'arg');
-    else if (term.kind === 'ArrayTerm') term.items.forEach((item) => this.argument(item));
-    else if (term.kind === 'ObjectTerm') term.entries.forEach(([, value]) => this.argument(value));
+    else if (term.kind === 'Ref') {
+      if (term.head.kind === 'Var') this.current().set(term.head.name, 'arg');
+      else this.argument(term.head);
+      term.path.forEach((segment) => this.argument(segment));
+    } else if (term.kind === 'ArrayTerm') {
+      term.items.forEach((item) => this.argument(item));
+    } else if (term.kind === 'ObjectTerm') {
+      term.entries.forEach(([, value]) => this.argument(value));
+    }
   }
 }
 
