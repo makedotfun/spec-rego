@@ -72,6 +72,9 @@ function causeConditions(dyn, target) {
 function unchecked(dyn, conds) {
   return conds.some((cond) => {
     const seg = dyn.ref.path[cond.pos];
+    if (seg.kind === 'Call' && seg.target?.kind === 'builtin') {
+      return !builtinMayReturn(seg.target.name, cond.value);
+    }
     if (seg.kind !== 'Var') return false;
     const origin = dyn.origins.get(seg.name);
     if (origin === undefined) return false;

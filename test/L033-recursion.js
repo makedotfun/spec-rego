@@ -96,4 +96,18 @@ test('where the variable gets its value is part of the cause', () => {
 test('no cycle, no error', () => {
   assert.deepEqual(errorsOf(['package test\np := q\nq := 1']), []);
   assert.deepEqual(errorsOf(['package test\np := data.test[x] if { x = "q" }\nq := 1']), []);
+  assert.deepEqual(errorsOf(['package test\np := data.test[["p"]]']), []);
+});
+
+test('a declared local is named as written, and a locals refusal preempts', () => {
+  assert.deepEqual(errorsOf(['package test\np := data.test[x] if { x := input.y }']), [
+    'rego_recursion_error: rule data.test.p may be recursive: data.test.p -> data.test.p (data.test[x] refers to data.test.p if x is "p" (x comes from input.y))',
+  ]);
+  assert.deepEqual(errorsOf(['package test\np[x] := 1 if { some x in ["a"]; q }\nq := p']), [
+    'rego_recursion_error: rule data.test.p[x] is recursive: data.test.p[x] -> data.test.q -> data.test.p[x]',
+    'rego_recursion_error: rule data.test.q is recursive: data.test.q -> data.test.p[x] -> data.test.q',
+  ]);
+  assert.deepEqual(errorsOf(['package test\nf(x) := f(x) if { x := 1 }']), [
+    'rego_compile_error: arg x redeclared',
+  ]);
 });

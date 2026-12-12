@@ -31,9 +31,11 @@ export function constantValue(term) {
   }
 }
 
-/** A variable's name as OPA writes it back: a wildcard's generated name is `_`. */
-export function varText(name) {
-  return name.startsWith('_$') ? '_' : name;
+/** A variable's name as OPA writes it back: a wildcard is `_`, a declared local its source name. */
+export function varText(name, text) {
+  if (name.startsWith('_$')) return '_';
+  if (/^__localq?\d+__$/.test(name)) return text ?? name;
+  return name;
 }
 
 function segmentText(seg) {
@@ -66,7 +68,7 @@ export function termText(term) {
     case 'Scalar':
       return textOf(term.value);
     case 'Var':
-      return varText(term.name);
+      return varText(term.name, term.text);
     case 'Ref':
       return refText(term);
     case 'Call':
@@ -95,7 +97,7 @@ function literalText(lit) {
     case 'Expr':
       return termText(lit.term);
     case 'Some':
-      return `some ${lit.vars.map((v) => varText(v.name)).join(', ')}`;
+      return `some ${lit.vars.map((v) => varText(v.name, v.text)).join(', ')}`;
     case 'SomeIn':
     case 'Every': {
       const key = lit.key ? `${termText(lit.key)}, ` : '';

@@ -132,10 +132,8 @@ function recordDeps(node, mains, visitRef) {
     if (bindings === null) bindings = orderedVarBindings(rule.body);
     const known = knownBefore(bindings, index);
     const bound = varsBefore(rule, index);
-    if (known.size === 0) {
-      visitRef(ref, ref.path, index, bound, phase, mains.filter((m) => maySelect(ref.path, m)));
-      return;
-    }
+    // Expansion also folds a constant segment (`["p"][0]`, `["p"]`) to the value it holds, so a
+    // segment that cannot equal a rule's segment selects nothing, as OPA's graph has it.
     const expanded = expandPath(ref.path, known);
     const sel = expanded.length === 1 ? expanded[0] : ref.path;
     for (const path of expanded) {
