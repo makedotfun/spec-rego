@@ -111,6 +111,17 @@ export class Env {
     return new Env(this.ctx, new Frame(name, value, this.frame));
   }
 
+  /** This Env with every binding of `names` dropped, as a declaration that shadows them leaves it. */
+  without(names) {
+    const drop = new Set(names);
+    const kept = [];
+    for (let f = this.frame; f !== null; f = f.next) if (!drop.has(f.name)) kept.push(f);
+    if (kept.length === 0) return this.frame === null ? this : new Env(this.ctx);
+    let frame = null;
+    for (let i = kept.length - 1; i >= 0; i--) frame = new Frame(kept[i].name, kept[i].value, frame);
+    return new Env(this.ctx, frame);
+  }
+
   /** These bindings under another Context. */
   withContext(ctx) {
     return new Env(ctx, this.frame);
