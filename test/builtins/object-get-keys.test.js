@@ -7,8 +7,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { rego } from '../../src/index.js';
-import { LEAF, register } from '../../src/builtins/object-get-keys.js';
-import * as coreRegistry from '../../src/core/registry.js';
 import { builtinOf } from '../../src/core/registry.js';
 import { num } from '../../src/core/number.js';
 import { arrayOf, objectOf, setOf } from '../../src/core/value.js';
@@ -164,18 +162,13 @@ test('through rego(): hits bind, paths work, and non-objects are undefined unles
   }
 });
 
-test('LEAF and register name this leaf and register both builtin names', () => {
-  assert.equal(LEAF, 'L050-object-get-keys');
-  const seen = new Map();
-  register({
-    defineBuiltin(name, impl) {
-      seen.set(name, impl);
-    },
-  });
-  assert.deepEqual([...seen.keys()].sort(), ['object.get', 'object.keys']);
-  assert.deepEqual(seen.get('object.get').fn([obj([['a', num(1)]]), 'a', num(2)], { name: 'object.get', ctx: null }), num(1));
-  assert.deepEqual([...seen.get('object.keys').fn([obj([['a', num(1)]])], { name: 'object.keys', ctx: null })], ['a']);
-  // No registry, and the core registry this module loaded into, are both no-ops rather than a second definition.
-  register();
-  register(coreRegistry);
+test('both builtins are reachable through the core registry and through rego()', () => {
+  // Loading src/index.js loads src/modules.js, which imports this leaf for its side effects; the leaf
+  // registers its builtins with defineBuiltin at top level, as every other builtin module does.
+  assert.equal(typeof builtinOf('object.get')?.fn, 'function');
+  assert.equal(typeof builtinOf('object.keys')?.fn, 'function');
+  assert.deepEqual(callGet(obj([['a', num(1)]]), 'a', num(2)), num(1));
+  assert.deepEqual([...callKeys(obj([['a', num(1)]]))], ['a']);
+  assert.deepEqual(bindings('x := object.get({"a": 1}, "a", 2)'), [{ x: 1 }]);
+  assert.deepEqual(bindings('x := object.keys({"a": 1})'), [{ x: ['a'] }]);
 });
