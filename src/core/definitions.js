@@ -1,7 +1,8 @@
 // What the definitions of one rule or function give (DESIGN.md "Rules and documents"): each definition's values, the
 // one value they must agree on or OPA's conflict error, and the parts other leaves own, an `else` chain (L017-else)
 // and the `default` (L008-default). Until those two land, a chain answers with its first branch alone and a default
-// only beside other definitions, as the evaluation core reads them.
+// only beside other definitions, as the evaluation core reads them. A definition's values carry the branch that
+// gave each one ({value, rule}), so a conflict error names the `else` line a value came from, not its definition's.
 
 import { Env } from './env.js';
 import { CODES, RegoError, regoError } from './errors.js';
@@ -16,11 +17,37 @@ const QUOTED = 80;
 
 const BUILT = new Set(['ArrayTerm', 'ObjectTerm', 'SetTerm', 'Call']);
 
+const isBuiltinError = (err) => err instanceof RegoError
+  && (err.code === CODES.evalType || err.code === CODES.evalBuiltin);
+
+/**
+ * One step of `iterator`, or null when it is done or a builtin error ended it. That error makes
+ * the branch it came from undefined: it is set aside for the strict switch (the query answers
+ * with the first one set aside), and strict it stops the query at once. Any other error (a
+ * nested conflict, a demand for another rule set) passes through.
+ */
+export function stepOf(iterator, ctx) {
+  try {
+    const step = iterator.next();
+    return step.done ? null : step;
+  } catch (err) {
+    if (!isBuiltinError(err)) throw err;
+    if (ctx.builtinErrors[ctx.builtinErrors.length - 1] !== err) ctx.builtinErrors.push(err);
+    if (ctx.strict) throw err;
+    return null;
+  }
+}
+
 /** The values of `rule`'s head under each env of its body: `true` for a head without one. */
 export function* headValues(rule, env) {
   for (const e of evalBody(rule.body, env)) {
     if (rule.value === null) yield true;
-    else for (const [value] of evaluate(rule.value, e)) yield value;
+    else {
+      const head = evaluate(rule.value, e)[Symbol.iterator]();
+      for (let pair = stepOf(head, env.ctx); pair !== null; pair = stepOf(head, env.ctx)) {
+        yield pair.value[0];
+      }
+    }
   }
 }
 
@@ -36,20 +63,28 @@ function* firstBranch(rule, env) {
 export const anyValue = () => true;
 
 /**
- * The values the definition `rule` gives under `env` (the Env its body starts from): its head's, or, when it gives
- * none, its `else` chain's. `args` are a function's argument values; a value `accepts(value)` refuses, one a call's
- * output cannot take, counts as not given.
+ * The values the definition `rule` gives under `env` (the Env its body starts from), each with the branch that gave
+ * it: its head's, or, when it gives none (its body never holds, its head is always undefined, or a builtin error
+ * made it undefined), its `else` chain's. `args` are a function's argument values; a value `accepts(value)` refuses,
+ * one a call's output cannot take, counts as not given.
  */
 export function* definitionValues(rule, env, args = null, accepts = anyValue) {
   let defined = false;
-  for (const value of headValues(rule, env)) {
-    if (!accepts(value)) continue;
+  const own = headValues(rule, env)[Symbol.iterator]();
+  for (let step = stepOf(own, env.ctx); step !== null; step = stepOf(own, env.ctx)) {
+    if (!accepts(step.value)) continue;
     defined = true;
-    yield value;
+    yield { value: step.value, rule };
   }
   if (defined || rule.else === null) return;
-  const chain = landedRule('else', 'values') ?? firstBranch;
-  for (const value of chain(rule, env, args, accepts)) if (accepts(value)) yield value;
+  const entries = landedRule('else', 'entries');
+  if (entries !== undefined) {
+    for (const [value, branch] of entries(rule, env, args, accepts)) {
+      if (accepts(value)) yield { value, rule: branch };
+    }
+    return;
+  }
+  for (const value of firstBranch(rule, env)) if (accepts(value)) yield { value, rule: rule.else };
 }
 
 /** The value of `ruleSet`'s default under `ctx`, or undefined. */
@@ -94,10 +129,11 @@ function conflicting(rules, ctx, valuesOf) {
   ctx.strict = false;
   try {
     for (const rule of rules) {
-      for (const value of valuesOf(rule)) {
+      for (const item of valuesOf(rule)) {
+        const { value, rule: from } = entryOf(item, rule);
         if (found.length > 0 && equal(value, found[0].value)) continue;
         if (found.length === LISTED) return { found, more: true };
-        found.push({ value, rule });
+        found.push({ value, rule: from });
         if (found.length > 1) break;
       }
     }
@@ -115,16 +151,22 @@ function conflictError(what, { found, more }) {
   return regoError(CODES.evalConflict, `${what}:${lines.join('')}${more ? '\n  ...' : ''}`);
 }
 
+// A value of a definition, with the branch that gave it; a bare value stands for its rule's own.
+const entryOf = (item, rule) => (item !== null && typeof item === 'object'
+  && 'value' in item && 'rule' in item ? item : { value: item, rule });
+
 /**
  * The one value of `ruleSet`'s definitions under `ctx`, or undefined when none gives any. `valuesOf(rule)` iterates
- * the values of a definition. Definitions that disagree are an eval_conflict_error: `what` (the rule or function),
- * then each value that takes part and the place of the rule that gives it.
+ * the values of a definition, each bare or with its branch as definitionValues gives them. Definitions that disagree
+ * are an eval_conflict_error: `what` (the rule or function), then each value that takes part and the place of the
+ * branch that gives it.
  */
 export function agreedValue(ruleSet, what, ctx, valuesOf) {
   const settled = settledByFirst(ruleSet.rules);
   let agreed;
   for (const rule of ruleSet.rules) {
-    for (const value of valuesOf(rule)) {
+    for (const item of valuesOf(rule)) {
+      const { value } = entryOf(item, rule);
       if (settled) return value;
       if (agreed === undefined) agreed = value;
       else if (!equal(value, agreed)) throw conflictError(what, conflicting(ruleSet.rules, ctx, valuesOf));

@@ -19,8 +19,15 @@ class RuleCache {
     if (this.#store.has(rs)) return true;
     if (rs !== null && typeof rs === 'object' && (rs.kind === 'set' || rs.kind === 'complete')) {
       const entry = ruleOf(rs.kind);
-      if (entry !== null && typeof entry === 'object' && typeof entry.value === 'function') {
-        const val = entry.value(rs, this.#ctx);
+      // A complete set with an else chain is the else leaf's to compute once it has landed
+      // (its `completeValue`): the complete leaf answers a chain with its first branch alone,
+      // the reduced reading from before L017-else, as core/definitions.js's firstBranch was.
+      const chained = rs.kind === 'complete' && rs.rules.some((rule) => rule.else !== null)
+        ? ruleOf('else') : null;
+      const compute = typeof chained?.completeValue === 'function' ? chained.completeValue
+        : entry !== null && typeof entry === 'object' ? entry.value : undefined;
+      if (typeof compute === 'function') {
+        const val = compute(rs, this.#ctx);
         this.#store.set(rs, val);
         return true;
       }
