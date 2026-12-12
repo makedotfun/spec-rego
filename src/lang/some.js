@@ -96,4 +96,7 @@ const LATER = new Set(['rego_unsafe_var_error', 'rego_type_error', 'rego_recursi
 
 onStageError((name, error, program) => {
   if (name === 'modules' && LATER.has(error?.code)) checkSomeScope(program);
+  // An unused declaration is reported only when no declaration conflict stands (`x := 1; some x` is the
+  // conflict, not the unused local), so that refusal of the `locals` stage is asked after this walk.
+  if (name === 'locals' && /^declared var .* unused$/.test(error?.message ?? '')) checkSomeScope(program);
 });
