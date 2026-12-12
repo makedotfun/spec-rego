@@ -1,11 +1,25 @@
-// L051-object-remove-filter: object.remove, object.filter. Its row is in DESIGN.md "Leaves". The seed's stub:
-// everything it registers throws this leaf's not-implemented RegoError; the leaf's pull request replaces it whole.
-
-import { notImplemented } from '../core/errors.js';
+// L051-object-remove-filter: object.remove, object.filter (top-level keys only).
 import { defineBuiltin } from '../core/registry.js';
+import { operandOf } from '../core/operands.js';
+import { RegoObject, RegoSet, keyOf, objectOf } from '../core/value.js';
 
-const LEAF = 'L051-object-remove-filter';
-const stub = () => notImplemented(LEAF);
+function keySet(name, keys) {
+  operandOf(name, 2, keys, 'object', 'set', 'array');
+  if (keys instanceof RegoObject) return new Set(keys.keys().map(keyOf));
+  if (keys instanceof RegoSet) return new Set(keys.values().map(keyOf));
+  return new Set(keys.map(keyOf));
+}
 
-defineBuiltin('object.remove', { fn: stub });
-defineBuiltin('object.filter', { fn: stub });
+function select(name, obj, keys, keep) {
+  operandOf(name, 1, obj, 'object');
+  const wanted = keySet(name, keys);
+  return objectOf(obj.entries().filter(([k]) => wanted.has(keyOf(k)) === keep));
+}
+
+defineBuiltin('object.remove', {
+  fn: ([obj, keys]) => select('object.remove', obj, keys, false),
+});
+
+defineBuiltin('object.filter', {
+  fn: ([obj, keys]) => select('object.filter', obj, keys, true),
+});
