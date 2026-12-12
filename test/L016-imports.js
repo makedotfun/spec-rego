@@ -194,3 +194,33 @@ test('a keyword at the path end is fine with an alias, and in the middle without
     '[]',
   );
 });
+
+test('a future or rego import name collides with a data import of that name', () => {
+  compileError(
+    ['package test\nimport rego.v1\nimport data.foo.v1\np := 1\n'],
+    'import must not shadow import rego.v1',
+  );
+  compileError(
+    ['package test\nimport future.keywords\nimport data.foo.keywords\np := 1\n'],
+    'import must not shadow import future.keywords',
+  );
+});
+
+test('an input import alias resolves in partial rules and beside a default', () => {
+  assert.equal(
+    run({
+      modules: ['package test\nimport input.k as kk\nimport input.v as vv\np[kk] := vv\n'],
+      input: '{"k": "a", "v": 3}',
+      query: 'data.test.p',
+    }),
+    '[{"expressions":[{"text":"data.test.p","value":{"a":3}}]}]',
+  );
+  assert.equal(
+    run({
+      modules: ['package test\nimport input.v as vv\ndefault p := 0\np := vv if { vv > 0 }\n'],
+      input: '{"v": -1}',
+      query: 'data.test.p',
+    }),
+    '[{"expressions":[{"text":"data.test.p","value":0}]}]',
+  );
+});
