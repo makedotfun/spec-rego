@@ -10,6 +10,7 @@ import { ruleOf } from './registry.js';
 class RuleCache {
   #ctx;
   #store = new Map();
+  #chained = new Set();
 
   constructor(ctx) {
     this.#ctx = ctx;
@@ -29,7 +30,17 @@ class RuleCache {
   }
 
   get(rs) {
-    return this.#store.get(rs);
+    const val = this.#store.get(rs);
+    // A complete set left undefined may still answer past a first `else` branch (L017-else), whichever
+    // path computed it; the chain settles it once, here where every reader asks.
+    if (val !== undefined || rs === null || typeof rs !== 'object' || rs.kind !== 'complete') return val;
+    if (this.#chained.has(rs)) return val;
+    const chain = ruleOf('else');
+    if (chain === null || typeof chain !== 'object' || typeof chain.complete !== 'function') return val;
+    this.#chained.add(rs);
+    const settled = chain.complete(rs, this.#ctx);
+    if (settled !== undefined) this.#store.set(rs, settled);
+    return settled;
   }
 
   set(rs, val) {
