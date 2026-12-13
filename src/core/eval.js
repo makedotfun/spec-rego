@@ -196,7 +196,8 @@ function* evalNot(literal, env) {
   if (!any) yield env;
 }
 
-function setAtPath(doc, path, value) {
+/** `doc` with `value` at `path`: an object rebuilt along the way, other kinds replaced. */
+export function setAtPath(doc, path, value) {
   if (path.length === 0) return value;
   const [head, ...rest] = path;
   const pairs = isObject(doc) ? doc.entries().filter(([k]) => !equal(k, head)) : [];
@@ -205,12 +206,14 @@ function setAtPath(doc, path, value) {
   return objectOf(pairs);
 }
 
-function* evalWith(literal, env) {
-  const mods = literal.with.slice(0, 1);
+/**
+ * The envs of `visit(ctx, env)` under `mods` (each `with` target and its value), applied in order: on the last one
+ * `visit` runs and yields its own; a target that is neither `input` nor `data` skips that value, as OPA does.
+ */
+export function* withBindings(mods, env, visit) {
   function* apply(index, ctx, e) {
     if (index === mods.length) {
-      const inner = { ...literal, with: [] };
-      for (const e2 of evalLiteral(inner, e.withContext(ctx))) yield e2.withContext(env.ctx);
+      yield* visit(ctx, e);
       return;
     }
     const { target, value } = mods[index];
@@ -225,6 +228,13 @@ function* evalWith(literal, env) {
     }
   }
   yield* apply(0, env.ctx, env);
+}
+
+function* evalWith(literal, env) {
+  yield* withBindings(literal.with.slice(0, 1), env, function* (ctx, e) {
+    const inner = { ...literal, with: [] };
+    for (const e2 of evalLiteral(inner, e.withContext(ctx))) yield e2.withContext(env.ctx);
+  });
 }
 
 /** The envs under which the body literal `literal` holds. */
