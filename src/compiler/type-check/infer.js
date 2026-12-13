@@ -3,136 +3,27 @@
 // undefined ref through `data` is deferred to the end of its rule or query, as OPA reports it.
 
 import { catalogueEntry } from '../../core/catalogue.js';
-import { CODES } from '../../core/errors.js';
-import { textOf } from '../../core/text.js';
 import { typeName } from '../../core/value.js';
+import { SILENT, bindPattern, indexType, keyTypeOf, report } from './index-type.js';
 import {
-  ANY, arrayOf, dynamicObject, isAny, isUnion, scalar, setOf, staticArray, subtype, unionOf,
+  ANY, arrayOf, dynamicObject, isAny, isNever, isUnion, overlaps, scalar, setOf, staticArray,
+  subtype, unionOf,
 } from './subtype.js';
+
+export { bindPattern, indexType };
 
 const BOOLEAN = scalar('boolean');
 
-function report(ctx, message, deferred = false) {
-  if (ctx.errors === null) return;
-  (deferred ? ctx.deferred : ctx.errors).push({ code: CODES.type, message });
-}
-
-function segText(seg) {
-  const dotted = seg.kind === 'Scalar' && typeof seg.value === 'string'
-    && /^[A-Za-z_][A-Za-z0-9_]*$/.test(seg.value);
-  return dotted ? `.${seg.value}` : `[${termText(seg)}]`;
-}
-
-function termText(node) {
-  switch (node.kind) {
-    case 'Scalar': return textOf(node.value);
-    case 'Var': return node.name;
-    case 'Ref': return refText(node);
-    case 'ArrayTerm': return `[${node.items.map(termText).join(', ')}]`;
-    case 'SetTerm': return node.items.length === 0 ? 'set()' : `{${node.items.map(termText).join(', ')}}`;
-    case 'ObjectTerm':
-      return `{${node.entries.map(([k, v]) => `${termText(k)}: ${termText(v)}`).join(', ')}}`;
-    default: return node.text ?? '';
-  }
-}
-
-function refText(node) {
-  return termText(node.head) + node.path.map(segText).join('');
-}
-
-function undefinedRef(ctx, node, isData) {
-  report(ctx, `undefined ref: ${refText(node)}`, isData);
-  return ANY;
-}
-
-function indexArray(ctx, type, seg, node, isData) {
-  if (type.static === null) return type.dynamic;
-  if (seg.kind === 'Scalar' && seg.value !== null && typeof seg.value === 'object') {
-    const i = Number(seg.value.text);
-    if (Number.isInteger(i) && i >= 0 && i < type.static.length) return type.static[i];
-    return undefinedRef(ctx, node, isData);
-  }
-  if (seg.kind === 'Scalar') return undefinedRef(ctx, node, isData);
-  return unionOf(type.static);
-}
-
-function indexObject(ctx, type, seg, node, isData) {
-  if (seg.kind === 'Scalar' && typeof seg.value === 'string') {
-    const field = type.static?.find((f) => f.key === seg.value);
-    if (field !== undefined) return field.value;
-    if (type.dynamic !== null) return type.dynamic.value;
-    return undefinedRef(ctx, node, isData);
-  }
-  if (seg.kind === 'Scalar') {
-    if (type.dynamic !== null) return type.dynamic.value;
-    return undefinedRef(ctx, node, isData);
-  }
-  const values = (type.static ?? []).map((f) => f.value);
-  if (type.dynamic !== null) values.push(type.dynamic.value);
-  return unionOf(values);
-}
-
-/** The type of `type[seg]`; `node` is the whole ref, for an undefined-ref message. */
-export function indexType(ctx, type, seg, node, isData) {
-  if (isAny(type)) return ANY;
-  if (isUnion(type)) {
-    const ok = [];
-    for (const m of type.of) {
-      const [savedErrors, savedDeferred] = [ctx.errors, ctx.deferred];
-      ctx.errors = [];
-      ctx.deferred = [];
-      const out = indexType(ctx, m, seg, node, isData);
-      if (ctx.errors.length === 0 && ctx.deferred.length === 0) ok.push(out);
-      [ctx.errors, ctx.deferred] = [savedErrors, savedDeferred];
-    }
-    return ok.length > 0 ? unionOf(ok) : undefinedRef(ctx, node, isData);
-  }
-  if (type.kind === 'array') return indexArray(ctx, type, seg, node, isData);
-  if (type.kind === 'object') return indexObject(ctx, type, seg, node, isData);
-  if (type.kind === 'set') {
-    if (seg.kind === 'Scalar') {
-      const segKind = typeName(seg.value);
-      const members = isUnion(type.of) ? type.of.of : [type.of];
-      if (!members.some((m) => isAny(m) || m.kind === segKind)) return undefinedRef(ctx, node, isData);
-    }
-    return type.of;
-  }
-  return undefinedRef(ctx, node, isData);
-}
-
-/** Give the variables of pattern `term` the parts of `type` they stand for, in `env`. */
-export function bindPattern(term, type, env, overwrite = false) {
-  if (term.kind === 'Var') {
-    if (overwrite || !env.has(term.name) || isAny(env.get(term.name))) env.set(term.name, type);
-  } else if (term.kind === 'ArrayTerm') {
-    term.items.forEach((item, i) => bindPattern(item, indexType(SILENT, type,
-      { kind: 'Scalar', value: { text: String(i) } }, term, false), env, overwrite));
-  } else if (term.kind === 'ObjectTerm') {
-    for (const [key, value] of term.entries) bindPattern(value, indexType(SILENT, type, key, term, false), env, overwrite);
-  }
-}
-
-// The type of a key iterating `domain`: an array's index, a set's element, an object's key.
-function keyTypeOf(domain) {
-  if (isAny(domain)) return ANY;
-  if (isUnion(domain)) return unionOf(domain.of.map(keyTypeOf));
-  if (domain.kind === 'array') return scalar('number');
-  if (domain.kind === 'set') return domain.of;
-  if (domain.kind === 'object') return domain.dynamic !== null ? domain.dynamic.key : scalar('string');
-  return ANY;
-}
-
-const SILENT = { errors: null, deferred: [] };
 
 function inferRef(ctx, node, env) {
   const head = node.head;
   if (head.kind === 'Var' && head.name === 'data') {
-    const { type, rest } = ctx.dataType(node.path);
+    const { type, rest, indexAs } = ctx.dataType(node.path);
     let out = type;
-    for (const seg of rest) {
+    rest.forEach((seg, i) => {
       inferTerm(ctx, seg, env);
-      out = indexType(ctx, out, seg, node, true);
-    }
+      out = indexType(ctx, i === 0 && indexAs !== undefined ? indexAs : out, seg, node, true);
+    });
     return out;
   }
   let out = inferTerm(ctx, head, env);
@@ -156,15 +47,40 @@ function inferSpecial(ctx, node, env, name) {
   if (name === 'eq') {
     const ta = inferTerm(ctx, a, env);
     const tb = inferTerm(ctx, b, env);
+    if (!overlaps(ta, tb)) report(ctx, 'match error');
     bindPattern(a, tb, env);
     bindPattern(b, ta, env);
     return BOOLEAN;
   }
-  // internal.member_2 / member_3: the value (and key) take the domain's element types.
+  // internal.member_2 / member_3: the value (and key) take the domain's element types, and a
+  // value (or key) whose known type cannot be an element (or key) is a match error. A domain
+  // that is no collection matches nothing and errors nothing, as OPA has it.
   const domain = inferTerm(ctx, node.args[node.args.length - 1], env);
   const value = node.args[node.args.length - 2];
-  bindPattern(value, indexType(SILENT, domain, { kind: 'Var', name: '_' }, node, false), env, true);
-  if (node.args.length === 3) bindPattern(node.args[0], keyTypeOf(domain), env, true);
+  const elem = indexType(SILENT, domain, { kind: 'Var', name: '_' }, node, false);
+  const valueType = inferTerm(ctx, value, env);
+  if (['array', 'set', 'object'].includes(domain.kind) && !isNever(elem)
+    && !overlaps(valueType, elem)) {
+    report(ctx, 'match error');
+  }
+  bindPattern(value, isNever(elem) ? ANY : elem, env);
+  const domainTerm = node.args[node.args.length - 1];
+  if (domainTerm.kind === 'Var' && isAny(domain) && !isAny(valueType)) {
+    const keyType = node.args.length === 3 ? inferTerm(ctx, node.args[0], env) : ANY;
+    const shapes = [dynamicObject(keyType, valueType)];
+    if (overlaps(keyType, scalar('number'))) shapes.push(arrayOf(valueType));
+    if (overlaps(keyType, valueType)) shapes.push(setOf(valueType));
+    env.set(domainTerm.name, unionOf(shapes));
+  }
+  if (node.args.length === 3) {
+    const keyType = keyTypeOf(domain);
+    const haveKey = inferTerm(ctx, node.args[0], env);
+    if (['array', 'set', 'object'].includes(domain.kind) && !isNever(keyType)
+      && !overlaps(haveKey, keyType)) {
+      report(ctx, 'match error');
+    }
+    bindPattern(node.args[0], isNever(keyType) ? ANY : keyType, env);
+  }
   return BOOLEAN;
 }
 
@@ -200,6 +116,11 @@ function inferCall(ctx, node, env) {
   const out = node.args[arity];
   if (out !== undefined) {
     if (out.kind === 'Var' || out.kind === 'ArrayTerm' || out.kind === 'ObjectTerm' || out.kind === 'SetTerm') {
+      const patternKind = { ArrayTerm: 'array', ObjectTerm: 'object', SetTerm: 'set' }[out.kind];
+      if (patternKind !== undefined && !isAny(result) && !isUnion(result)
+        && result.kind !== patternKind) {
+        report(ctx, `${name}: invalid argument(s)`);
+      }
       bindPattern(out, result, env);
     } else if (!subtype(result, inferTerm(ctx, out, env))) {
       report(ctx, `${name}: invalid argument(s)`);
@@ -272,15 +193,19 @@ function inferObject(ctx, node, env) {
         : { key: unionOf([dynamic.key, keyType]), value: unionOf([dynamic.value, valueType]) };
     }
   }
-  return { kind: 'object', static: fields.length > 0 ? fields : null, dynamic };
+  return { kind: 'object', static: fields, dynamic };
 }
 function inferLiteral(ctx, lit, env) {
   switch (lit.kind) {
     case 'Expr': inferTerm(ctx, lit.term, env); break;
     case 'SomeIn': {
       const domain = inferTerm(ctx, lit.domain, env);
-      bindPattern(lit.value, indexType(SILENT, domain, { kind: 'Var', name: '_' }, lit.domain, false), env, true);
-      if (lit.key) bindPattern(lit.key, keyTypeOf(domain), env, true);
+      const elem = indexType(SILENT, domain, { kind: 'Var', name: '_' }, lit.domain, false);
+      bindPattern(lit.value, isNever(elem) ? ANY : elem, env, true);
+      if (lit.key) {
+        const key = keyTypeOf(domain);
+        bindPattern(lit.key, isNever(key) ? ANY : key, env, true);
+      }
       break;
     }
     case 'Every': inferTerm(ctx, lit.domain, env); break;

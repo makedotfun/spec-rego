@@ -4,23 +4,20 @@
 // ref against the type it indexes, reporting rego_type_error as OPA v1.23.0 does. Input and base
 // data are `any`: only what the program itself defines can be known to be wrong.
 
-import { catalogueEntry } from '../core/catalogue.js';
+import { onStageError } from '../core/compile.js';
 import { CODES, RegoError } from '../core/errors.js';
 import { defineStage } from '../core/registry.js';
 import { refPathText } from '../core/text.js';
-import { compareStrings, isNumber, keyOf } from '../core/value.js';
+import { isNumber, keyOf } from '../core/value.js';
+import { checkFunctions, dottedName, orderedModules, ruleAt, walkCalls } from './type-check/functions.js';
 import { bindPattern, inferBody, inferTerm } from './type-check/infer.js';
-import { ANY, dynamicObject, isAny, scalar, setOf, staticObject, unionOf } from './type-check/subtype.js';
+import { paramConstraints, patternType } from './type-check/params.js';
+import {
+  ANY, NEVER, dynamicObject, isAny, scalar, setOf, staticObject, unionOf,
+} from './type-check/subtype.js';
 
 const segKey = (v) => (isNumber(v) ? `n:${v.text}` : keyOf(v));
 const pathKey = (path) => path.map(segKey).join('/');
-
-function orderedModules(program) {
-  return program.modules
-    .map((mod, idx) => ({ mod, name: `module-${idx}.rego` }))
-    .sort((a, b) => compareStrings(a.name, b.name))
-    .map((entry) => entry.mod);
-}
 
 function nodeAt(tree, path) {
   let node = tree;
@@ -29,74 +26,6 @@ function nodeAt(tree, path) {
     node = node.children.get(segKey(seg));
   }
   return node;
-}
-
-function dottedName(ref) {
-  if (ref.kind !== 'Ref' || ref.head.kind !== 'Var') return null;
-  const parts = [ref.head.name];
-  for (const seg of ref.path) {
-    if (seg.kind !== 'Scalar' || typeof seg.value !== 'string') return null;
-    parts.push(seg.value);
-  }
-  return parts.join('.');
-}
-
-function walkCalls(node, visit) {
-  if (!node || typeof node !== 'object') return;
-  if (node.kind === 'Call') visit(node);
-  for (const value of Object.values(node)) {
-    if (Array.isArray(value)) for (const item of value) walkCalls(item, visit);
-    else if (value !== null && typeof value === 'object' && value.kind !== undefined) walkCalls(value, visit);
-  }
-}
-
-/** The `functions` stage: a call whose target no builtin or rule defines is a type error. */
-export function checkFunctions(program) {
-  const errors = [];
-  const locals = new Set();
-  const collectLocals = (node) => {
-    if (!node || typeof node !== 'object') return;
-    if (node.kind === 'Call' && node.target?.name === 'assign') {
-      walkCalls(node.args[0], () => {});
-      const vars = [];
-      const grab = (t) => {
-        if (t?.kind === 'Var') vars.push(t.name);
-        else if (t?.kind === 'ArrayTerm' || t?.kind === 'SetTerm') t.items.forEach(grab);
-        else if (t?.kind === 'ObjectTerm') t.entries.forEach(([, val]) => grab(val));
-      };
-      grab(node.args[0]);
-      for (const name of vars) locals.add(name);
-    }
-    if (node.kind === 'Some') for (const v of node.vars) locals.add(v.name);
-    if (node.kind === 'SomeIn' || node.kind === 'Every') {
-      for (const t of [node.key, node.value]) if (t?.kind === 'Var') locals.add(t.name);
-    }
-    for (const value of Object.values(node)) {
-      if (Array.isArray(value)) for (const item of value) collectLocals(item);
-      else if (value !== null && typeof value === 'object' && value.kind !== undefined) collectLocals(value);
-    }
-  };
-  for (const mod of orderedModules(program)) {
-    for (const rule of mod.rules) {
-      const grabArg = (t) => {
-        if (t?.kind === 'Var') locals.add(t.name);
-        else if (t?.kind === 'ArrayTerm' || t?.kind === 'SetTerm') t.items.forEach(grabArg);
-        else if (t?.kind === 'ObjectTerm') t.entries.forEach(([, val]) => grabArg(val));
-      };
-      for (const arg of rule.args ?? []) grabArg(arg);
-      collectLocals(rule);
-    }
-  }
-  collectLocals(program.query);
-  const visit = (node) => {
-    if (node.target !== null) return;
-    if (node.fn.kind === 'Ref' && node.fn.head.kind === 'Var' && locals.has(node.fn.head.name)) return;
-    const name = dottedName(node.fn);
-    if (name !== null) errors.push({ code: CODES.type, message: `undefined function ${name}` });
-  };
-  for (const mod of orderedModules(program)) for (const rule of mod.rules) walkCalls(rule, visit);
-  walkCalls(program.query, visit);
-  if (errors.length > 0) throw new RegoError(errors);
 }
 
 // The types of every rule set and function signature, computed to a fixed point: a rule may read
@@ -131,7 +60,13 @@ class Checker {
       node = child;
       i += 1;
       if (node.rules !== null) {
-        return { type: this.ruleTypes.get(pathKey(node.path)) ?? ANY, rest: path.slice(i) };
+        const type = this.ruleTypes.get(pathKey(node.path)) ?? ANY;
+        // A rule defined as set() alone has type any as a value, yet indexing it is an
+        // undefined ref: index it as the empty set it is.
+        const defs = node.rules.rules;
+        const emptySet = node.rules.kind === 'complete' && defs.length === 1
+          && defs[0].value?.kind === 'SetTerm' && defs[0].value.items.length === 0;
+        return { type, rest: path.slice(i), indexAs: emptySet ? setOf(NEVER) : undefined };
       }
     }
     if (i === 0) return { type: ANY, rest: [] };
@@ -165,65 +100,16 @@ class Checker {
     return rule.else ? unionOf([own, this.definitionType(rule.else, params)]) : own;
   }
 
-  // A parameter's type from the declared arguments the bodies pass it straight to, unioned over
-  // every definition: one definition may require a string of it and another a number. A use in a
-  // body outside such an argument (a guard like is_number(t) or t > 0) widens it to any, as OPA
-  // does: the guard, not the call, decides.
-  paramConstraints(defs, arity) {
-    const found = Array.from({ length: arity }, () => []);
-    const widened = new Array(arity).fill(false);
-    const countVars = (node, name) => {
-      if (!node || typeof node !== 'object') return 0;
-      let n = node.kind === 'Var' && node.name === name ? 1 : 0;
-      for (const value of Object.values(node)) {
-        if (Array.isArray(value)) for (const item of value) n += countVars(item, name);
-        else if (value !== null && typeof value === 'object' && value.kind !== undefined) {
-          n += countVars(value, name);
-        }
-      }
-      return n;
-    };
-    for (const rule of defs) {
-      const names = (rule.args ?? []).map((arg) => (arg.kind === 'Var' ? arg.name : null));
-      const typed = new Array(arity).fill(0);
-      const visit = (node, inBody) => {
-        if (node.target?.kind !== 'builtin' && node.target?.kind !== 'function') return;
-        const entry = node.target.kind === 'builtin' ? catalogueEntry(node.target.name) : undefined;
-        const sig = node.target.kind === 'function'
-          ? this.signatures.get(pathKey(node.target.path)) : undefined;
-        const want = entry !== undefined ? entry.decl.args : sig?.params ?? [];
-        const result = entry !== undefined ? entry.decl.result : sig?.result;
-        node.args.forEach((arg, i) => {
-          if (arg.kind !== 'Var') return;
-          const p = names.indexOf(arg.name);
-          if (p < 0) return;
-          const decl = i < want.length ? want[i] : i === want.length ? result : undefined;
-          if (decl !== undefined && !isAny(decl)) {
-            found[p].push(decl);
-            if (inBody) typed[p] += 1;
-          }
-        });
-      };
-      const scan = (r) => {
-        walkCalls(r.value, (node) => visit(node, false));
-        walkCalls(r.key, (node) => visit(node, false));
-        walkCalls(r.body, (node) => visit(node, true));
-        names.forEach((name, p) => {
-          if (name !== null && countVars(r.body, name) > typed[p]) widened[p] = true;
-        });
-        if (r.else) scan(r.else);
-      };
-      scan(rule);
-    }
-    return found.map((ts, p) => (!widened[p] && ts.length > 0 ? unionOf(ts) : ANY));
-  }
-
   computeRuleSet(rs) {
     const key = pathKey(rs.path);
     const defs = [...rs.rules, ...(rs.default ? [rs.default] : [])];
     if (rs.kind === 'function') {
       const arity = defs[0]?.args?.length ?? 0;
-      const params = this.paramConstraints(defs, arity);
+      const constrained = paramConstraints(this.ctx, this.signatures, pathKey, defs, arity);
+      const params = constrained.map((type, i) => {
+        const pattern = unionOf(defs.map((rule) => patternType(this.ctx, rule.args?.[i])));
+        return isAny(pattern) ? type : pattern;
+      });
       const result = unionOf(defs.map((rule) => this.definitionType(rule, params)));
       this.signatures.set(key, { params, result });
       this.ruleTypes.set(key, result);
@@ -297,3 +183,36 @@ export function checkTypes(program) {
 
 defineStage('functions', checkFunctions);
 defineStage('types', checkTypes);
+
+// The modules stage reports a one-argument arity error in the plural and a called rule as an
+// undefined function; OPA's wording for both is this leaf's to give.
+onStageError((name, error, program) => {
+  if (name !== 'modules' || error?.code !== CODES.type || !Array.isArray(error.errors)) return;
+  let changed = false;
+  const errors = error.errors.map((e) => {
+    const arity = e.message.replace(/has arity (\d+), got 1 arguments$/, 'has arity $1, got 1 argument');
+    if (arity !== e.message) {
+      changed = true;
+      return { code: e.code, message: arity };
+    }
+    const undef = /^undefined function (\S+)$/.exec(e.message);
+    if (undef) {
+      const rs = ruleAt(program.tree, undef[1]);
+      if (rs !== null && rs !== undefined && rs.kind !== 'function') {
+        let n = 1;
+        const find = (node) => {
+          if (node.target === null && dottedName(node.fn) === undef[1]) n = node.args.length;
+        };
+        for (const mod of program.modules) for (const rule of mod.rules) walkCalls(rule, find);
+        walkCalls(program.query, find);
+        changed = true;
+        return {
+          code: e.code,
+          message: `function ${undef[1]} has arity 0, got ${n} argument${n === 1 ? '' : 's'}`,
+        };
+      }
+    }
+    return e;
+  });
+  if (changed) throw new RegoError(errors);
+});

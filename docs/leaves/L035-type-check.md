@@ -16,3 +16,11 @@ the type it indexes (`undefined ref: <ref>` when a known object or array cannot 
 A union is accepted where one member fits, as OPA accepts a rule defined with two types; `input`
 and base `data` are `any`, so only what the program defines can be known wrong. An undefined ref
 through `data` is reported after the call it stands in, in OPA's order.
+
+Unification (`=`) and membership (`in`) of two known, disjoint types are a `match error`, as are
+a static array or object matched against one of another shape; a scalar or empty domain matches
+nothing and errors nothing. A function parameter matched against a known type by `=`, `==` or `in`,
+or declared by a pattern argument, takes that type, unless another definition leaves it free. The
+empty set's element type is the bottom type: indexing `set()` is an undefined ref and `set()`
+matched against `set()` a match error, while a rule defined as `set()` alone still has type `any`
+as a value. A called rule is `function <name> has arity 0, got N argument(s)`.

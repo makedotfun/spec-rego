@@ -103,3 +103,38 @@ test('options-object fields may be omitted', () => {
   assert.equal(typeError([], 'x := json.marshal_with_options(1, {"indent": 1})'),
     'json.marshal_with_options: invalid argument(s)');
 });
+
+test('unification and membership of disjoint types are match errors', () => {
+  assert.equal(typeError([], 'x := 1; x = "a"'), 'match error');
+  assert.equal(typeError([], 'x := "a" in [1, 2]'), 'match error');
+  assert.equal(typeError([], '[x, 1] = ["a", "b"]'), 'match error');
+  assert.equal(typeError([], 'x = {"a": 1}; x = {"b": 2}'), 'match error');
+  noTypeError({ query: 'x := 1 in "abc"' });
+  noTypeError({ query: 'x := 1 in []' });
+  noTypeError({ query: 'x = [set()]; x = [set()]' });
+  assert.equal(typeError([], 'set() = set()'), 'match error');
+});
+
+test('a parameter matched against a known type is constrained', () => {
+  assert.equal(typeError(['package test\nf(t) := t in [1, 2]\nq := f("a")'],
+    'x := data.test.q'), 'data.test.f: invalid argument(s)');
+  assert.equal(typeError(['package test\nf(t) := true if { t = [1, "a"] }\nq := f(1)'],
+    'x := data.test.q'), 'data.test.f: invalid argument(s)');
+  assert.equal(typeError(['package test\nf([1, x]) := x\nq := f(["a", 2])'],
+    'x := data.test.q'), 'data.test.f: invalid argument(s)');
+  noTypeError({
+    modules: ['package test\nf(t) := true if { 1 in t }\nq := f(1)'],
+    query: 'x := data.test.q',
+  });
+});
+
+test('the empty set and a called rule', () => {
+  assert.equal(typeError([], 'x := set()[0]'), 'undefined ref: set()[0]');
+  assert.equal(typeError(['package test\np := set()\nq := p.a'], 'x := data.test.q'),
+    'undefined ref: data.test.p.a');
+  noTypeError({ modules: ['package test\np := set()\nq := p + 1'], query: 'x := data.test.q' });
+  assert.equal(typeError(['package test\np := 1\nq := p(1)'], 'x := data.test.q'),
+    'function data.test.p has arity 0, got 1 argument');
+  assert.equal(typeError(['package test\nf(a, b) := a\nq := f(1)'], 'x := data.test.q'),
+    'function data.test.f has arity 2, got 1 argument');
+});

@@ -6,6 +6,9 @@
 import { typeText } from '../../core/types.js';
 
 export const ANY = { kind: 'any', of: [] };
+// The bottom type: the element type of set(), which no value has. A union of no members is this,
+// not `any`: set() indexed is an undefined ref, and set() matched against set() is a match error.
+export const NEVER = { kind: 'never' };
 export const scalar = (kind) => ({ kind });
 export const arrayOf = (dynamic) => ({ kind: 'array', static: null, dynamic });
 export const staticArray = (elems) => ({ kind: 'array', static: elems, dynamic: null });
@@ -15,6 +18,7 @@ export const staticObject = (fields) => ({ kind: 'object', static: fields, dynam
 
 export const isAny = (t) => t.kind === 'any' && t.of.length === 0;
 export const isUnion = (t) => t.kind === 'any' && t.of.length > 0;
+export const isNever = (t) => t.kind === 'never';
 
 /** The union of `types`, flattened and deduplicated; `any` absorbs, one member stands alone. */
 export function unionOf(types) {
@@ -22,6 +26,7 @@ export function unionOf(types) {
   const seen = new Set();
   for (const t of types) {
     if (isAny(t)) return ANY;
+    if (isNever(t)) continue;
     for (const m of isUnion(t) ? t.of : [t]) {
       const key = typeText(m);
       if (!seen.has(key)) {
@@ -30,7 +35,7 @@ export function unionOf(types) {
       }
     }
   }
-  if (members.length === 0) return ANY;
+  if (members.length === 0) return NEVER;
   return members.length === 1 ? members[0] : { kind: 'any', of: members };
 }
 
@@ -47,6 +52,8 @@ function arraySubtype(have, want) {
 }
 
 function objectSubtype(have, want) {
+  if (want.static !== null && want.dynamic === null && have.static !== null
+    && have.static.some((f) => !want.static.some((g) => g.key === f.key))) return false;
   if (want.static !== null) {
     for (const field of want.static) {
       const own = have.static?.find((f) => f.key === field.key);
@@ -73,6 +80,8 @@ function objectSubtype(have, want) {
 
 /** Whether a value of type `have` may stand where `want` is declared. */
 export function subtype(have, want) {
+  if (isNever(have)) return true;
+  if (isNever(want)) return isAny(have);
   if (isAny(have) || isAny(want)) return true;
   if (isUnion(have)) return have.of.some((m) => subtype(m, want));
   if (isUnion(want)) return want.of.some((m) => subtype(have, m));
@@ -80,5 +89,48 @@ export function subtype(have, want) {
   if (have.kind === 'array') return arraySubtype(have, want);
   if (have.kind === 'set') return subtype(have.of, want.of);
   if (have.kind === 'object') return objectSubtype(have, want);
+  return true;
+}
+
+function arrayOverlaps(a, b) {
+  if (a.static !== null && b.static !== null) {
+    return a.static.length === b.static.length
+      && a.static.every((t, i) => overlaps(t, b.static[i], false));
+  }
+  if (a.static !== null) return a.static.every((t) => overlaps(t, b.dynamic, false));
+  if (b.static !== null) return b.static.every((t) => overlaps(t, a.dynamic, false));
+  return overlaps(a.dynamic, b.dynamic, false);
+}
+
+function objectOverlaps(a, b) {
+  if (a.static !== null && b.static !== null && a.dynamic === null && b.dynamic === null) {
+    return a.static.length === b.static.length && a.static.every((f) => {
+      const g = b.static.find((h) => h.key === f.key);
+      return g !== undefined && overlaps(f.value, g.value);
+    });
+  }
+  const fields = [...(a.static ?? []), ...(b.static ?? [])];
+  const dyn = a.dynamic ?? b.dynamic;
+  if (dyn !== null && fields.some((f) => !overlaps(f.value, dyn.value))) return false;
+  if (a.dynamic !== null && b.dynamic !== null) {
+    return overlaps(a.dynamic.key, b.dynamic.key) && overlaps(a.dynamic.value, b.dynamic.value);
+  }
+  return true;
+}
+
+/** Whether a value could have both types: unification (`=`, `in`) of disjoint types is a match error. */
+export function overlaps(a, b, top = true) {
+  if (isAny(a) || isAny(b)) return true;
+  if (isNever(a) || isNever(b)) return false;
+  if (isUnion(a)) return a.of.some((m) => overlaps(m, b, top));
+  if (isUnion(b)) return b.of.some((m) => overlaps(a, m, top));
+  if (a.kind !== b.kind) return false;
+  if (a.kind === 'array') return arrayOverlaps(a, b);
+  if (a.kind === 'set') {
+    if (isNever(a.of) && isNever(b.of)) return !top;
+    if (isNever(a.of) || isNever(b.of)) return true;
+    return overlaps(a.of, b.of);
+  }
+  if (a.kind === 'object') return objectOverlaps(a, b);
   return true;
 }
