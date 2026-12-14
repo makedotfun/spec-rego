@@ -219,8 +219,16 @@ function* evalWith(literal, env) {
       if (path.includes(undefined)) continue;
       let next;
       if (target.head.name === 'input') next = ctx.derive({ input: setAtPath(ctx.input, path, v) });
-      else if (target.head.name === 'data') next = ctx.derive({ data: setAtPath(ctx.data, path, v) });
-      else continue;
+      else if (target.head.name === 'data') {
+        // The replacement is recorded in `overrides` as well as placed in the base document: a
+        // `with` replacement shadows the virtual rules at and under its path (a plain base document
+        // merges with them instead), so the walk must tell the two apart. (L019 adaptation: without
+        // the record, the merged var-iteration below reads the real rules through a replacement.)
+        next = ctx.derive({
+          data: setAtPath(ctx.data, path, v),
+          overrides: [...(ctx.overrides ?? []), path],
+        });
+      } else continue;
       yield* apply(index + 1, next, e2);
     }
   }

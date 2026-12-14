@@ -3,8 +3,9 @@
 import { writtenKey } from '../../compiler/modules.js';
 import { evaluate } from '../../core/eval.js';
 import { isInteger, num, toBigInt } from '../../core/number.js';
+import { hookOf } from '../../core/registry.js';
 import { isArray, isNumber, isObject, isSet, isString } from '../../core/value.js';
-import { extentOf, mergeDocs, objectRuleLookup, ruleSetValue } from './rules.js';
+import { mergeDocs, objectRuleLookup, ruleSetValue, shadowedByWith } from './rules.js';
 
 const NO_EXP = /[eE]/;
 const BASE_INT_STR = /^([+-]?)(?:([0-9]+)(?:\.0*)?|\.0+)$/;
@@ -114,22 +115,21 @@ function* walkRuleNode(node, base, path, idx, env) {
   if (ruleVal !== undefined) yield* walkWithStep(ruleVal, path, idx, env, valueStep);
 }
 
-// A variable segment over a merged or nested-package node iterates the base document only;
-// over a flat rule package it iterates the package document.
+// A variable segment over a rule-tree node iterates the node's document — its extent, merged over the
+// base document where one is there (L019-virtual-docs: variables in refs over the rule tree). The old
+// code iterated the base document only over a nested-package node and the extent only over a flat rule
+// package, so `data.a[x]` over sub-packages, `data.test[x]` over a package with a sub-package, and
+// `data.a[x]` with base data all came back empty. The merged document is walked as a value, so a
+// variable continues into it segment by segment like any other value.
 function* walkUnboundNext(node, base, path, idx, env) {
-  const nested = [...node.children.values()].some((c) => c.rules === null && c.children.size > 0);
-  if (base !== undefined || nested) {
-    if (base !== undefined) yield* walkWithStep(base, path, idx, env, baseStep);
-    return;
-  }
-  const doc = extentOf(node, env.ctx);
+  const doc = base !== undefined ? mergeDocs(base, node, env.ctx) : hookOf('extent')(node, env.ctx);
   if (doc !== undefined) yield* walkWithStep(doc, path, idx, env, valueStep);
 }
 
 export function* walkData(path, idx, node, base, env) {
   if (node !== undefined && idx === path.length && node.rules === null) {
-    const doc = base !== undefined ? mergeDocs(base, node, env.ctx) : extentOf(node, env.ctx);
-    yield [doc, env];
+    const doc = base !== undefined ? mergeDocs(base, node, env.ctx) : hookOf('extent')(node, env.ctx);
+    if (doc !== undefined) yield [doc, env];
     return;
   }
   const hasVirtual = node !== undefined && (node.rules !== null || node.children.size > 0);
@@ -138,13 +138,18 @@ export function* walkData(path, idx, node, base, env) {
     return;
   }
   if (node.rules !== null) {
+    // A `with` replacement at or above this rule set shadows it: read the base document only.
+    if (shadowedByWith(node.path, env.ctx)) {
+      yield* walkWithStep(base, path, idx, env, baseStep);
+      return;
+    }
     yield* walkRuleNode(node, base, path, idx, env);
     return;
   }
   const atEnd = idx === path.length;
   const unboundNext = !atEnd && path[idx].kind === 'Var' && !env.isBound(path[idx].name);
   if (atEnd) {
-    const doc = base !== undefined ? mergeDocs(base, node, env.ctx) : extentOf(node, env.ctx);
+    const doc = base !== undefined ? mergeDocs(base, node, env.ctx) : hookOf('extent')(node, env.ctx);
     if (doc !== undefined) yield* walkWithStep(doc, path, idx, env, valueStep);
     return;
   }
@@ -181,7 +186,7 @@ export function dataAtGround(path, env) {
       }
       return base;
     }
-    if (node.rules !== null) {
+    if (node.rules !== null && !shadowedByWith(node.path, env.ctx)) {
       const rs = node.rules;
       if (rs.kind === 'object') {
         const hit = evalObjectLookup(rs, path[i], env.ctx);
@@ -195,6 +200,8 @@ export function dataAtGround(path, env) {
     base = base !== undefined ? baseStep(base, path[i]) : undefined;
   }
   if (node === undefined) return base;
-  if (node.rules !== null) return evalRuleValue(node.rules, env.ctx);
-  return base !== undefined ? mergeDocs(base, node, env.ctx) : extentOf(node, env.ctx);
+  if (node.rules !== null) {
+    return shadowedByWith(node.path, env.ctx) ? base : evalRuleValue(node.rules, env.ctx);
+  }
+  return base !== undefined ? mergeDocs(base, node, env.ctx) : hookOf('extent')(node, env.ctx);
 }

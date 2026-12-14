@@ -7,6 +7,8 @@
 import { Env } from '../../core/env.js';
 import { CODES, notImplemented, regoError } from '../../core/errors.js';
 import { evalBody, evaluate } from '../../core/eval.js';
+import { startsWith } from '../../core/paths.js';
+import { hookOf } from '../../core/registry.js';
 import { refPathText, textOfCapped } from '../../core/text.js';
 import { equal, isObject, keyOf, objectOf, setOf } from '../../core/value.js';
 
@@ -169,32 +171,46 @@ export function nodeDocument(node, ctx) {
   return extentOf(node, ctx);
 }
 
-/** The extent of a tree node: an object of every child's document (DESIGN.md "Rules and documents"). */
+/** Whether the data path `path` lies at or under a `with` replacement recorded in `ctx.overrides`
+ * (core/eval.js records each `with data.… as …` target there): a replacement shadows the virtual
+ * rules at and under its path, while a plain base document merges with them. */
+export function shadowedByWith(path, ctx) {
+  const overs = ctx.overrides;
+  return overs !== null && overs !== undefined && overs.some((o) => startsWith(path, o));
+}
+
+/** The extent of a tree node: an object of every child's document (DESIGN.md "Rules and documents").
+ * L019-virtual-docs owns the extent hook; this delegates to it so the merge and the object-rule lookup
+ * below share the one implementation the evaluation core walks through. */
 export function extentOf(node, ctx) {
-  const pairs = [];
-  for (const child of node.children.values()) {
-    const v = nodeDocument(child, ctx);
-    if (v !== undefined) pairs.push([child.key, v]);
-  }
-  return objectOf(pairs);
+  return hookOf('extent')(node, ctx);
 }
 
-function mergeValues(base, ext, depth = 0) {
-  if (isObject(base) && isObject(ext)) {
-    if (depth > 0) return ext;
-    const byKey = new Map();
-    for (const [k, v] of base.entries()) byKey.set(keyOf(k), [k, v]);
-    for (const [k, v] of ext.entries()) {
-      const id = keyOf(k);
-      byKey.set(id, byKey.has(id) ? [k, mergeValues(byKey.get(id)[1], v, depth + 1)] : [k, v]);
-    }
-    return objectOf([...byKey.values()]);
-  }
-  if (isObject(ext) && ext.size === 0) return base;
-  return ext;
-}
-
-/** The node's document with the base document `base` merged under it. */
+/** The node's document with the base document `base` merged under it: OPA's store merge, key by key. A base
+ * key with no virtual child passes through; a child with rules replaces the base value at its key when
+ * defined and leaves the base value alone when undefined; a child with no rules (a nested package) merges
+ * recursively, so base keys under it survive. A non-object base has nothing to merge under a package
+ * extent, so the extent stands alone. (L019 adaptation: the old flat merge replaced a nested package's
+ * whole document with the extent at depth > 0, dropping base keys under it — `data.a` over base
+ * `{"a":{"b":{"base":7}}}` and `package a.b` lost `base` — and did the same for an all-undefined nested
+ * package; the merge itself is L020-base-virtual's hook, whose landed helper this is.) */
 export function mergeDocs(base, node, ctx) {
-  return mergeValues(base, extentOf(node, ctx));
+  // A `with` replacement at or above this node shadows the virtual rules under it: the base document
+  // at this path stands as it is, unmerged.
+  if (shadowedByWith(node.path, ctx)) return base;
+  // A package with no rules at all contributes nothing, so the base document stands as it is.
+  if (node.children.size === 0 && base !== undefined) return base;
+  const byKey = new Map();
+  if (isObject(base)) {
+    for (const [k, v] of base.entries()) byKey.set(keyOf(k), [k, v]);
+  }
+  for (const child of node.children.values()) {
+    const id = keyOf(child.key);
+    const baseChild = isObject(base) ? base.get(child.key) : undefined;
+    const v = child.rules !== null
+      ? (shadowedByWith(child.path, ctx) ? baseChild : nodeDocument(child, ctx))
+      : mergeDocs(baseChild, child, ctx);
+    if (v !== undefined) byKey.set(id, [child.key, v]);
+  }
+  return objectOf([...byKey.values()]);
 }

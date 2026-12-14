@@ -9,7 +9,7 @@ import { defineRule } from '../core/registry.js';
 import { refPathText } from '../core/text.js';
 import { equal, keyOf, objectOf } from '../core/value.js';
 import { baseStep, valueStep, walkData, walkWithStep } from '../eval/eval/lookup.js';
-import { nodeDocument } from '../eval/eval/rules.js';
+import { nodeDocument, shadowedByWith } from '../eval/eval/rules.js';
 
 const CONFLICT_MSG = 'object keys must be unique';
 const activeStacks = new WeakMap();
@@ -227,6 +227,12 @@ function* walkObjectKey(node, base, path, idx, env) {
 }
 
 function* walkDataObj(path, idx, node, base, env) {
+  // A `with` replacement at or above this node shadows the virtual rules under it: the core walk
+  // reads the base document only (the object-rule lookup below would read the real rules).
+  if (node !== undefined && shadowedByWith(node.path, env.ctx)) {
+    yield* walkData(path, idx, node, base, env);
+    return;
+  }
   if (node === undefined || idx === path.length || !hasObjectRule(node)) {
     yield* walkData(path, idx, node, base, env);
     return;
