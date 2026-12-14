@@ -36,20 +36,37 @@ function* firstBranch(rule, env) {
 export const anyValue = () => true;
 
 /**
- * The values the definition `rule` gives under `env` (the Env its body starts from): its head's, or, when it gives
- * none, its `else` chain's. `args` are a function's argument values; a value `accepts(value)` refuses, one a call's
- * output cannot take, counts as not given.
+ * The [value, rule] pairs the definition `rule` gives under `env` (the Env its body
+ * starts from): its head's, each with the definition itself, or, when it gives none, its
+ * `else` chain's, each with the branch that gave it. `args` are a function's argument
+ * values; a value `accepts(value)` refuses, one a call's output cannot take, counts as
+ * not given. A builtin's failure in the head is set aside, as the evaluation core does
+ * it: not strict, the head gives nothing and the chain is tried; strict, it stops the
+ * query as itself.
  */
 export function* definitionValues(rule, env, args = null, accepts = anyValue) {
   let defined = false;
-  for (const value of headValues(rule, env)) {
-    if (!accepts(value)) continue;
-    defined = true;
-    yield value;
+  try {
+    for (const value of headValues(rule, env)) {
+      if (!accepts(value)) continue;
+      defined = true;
+      yield [value, rule];
+    }
+  } catch (err) {
+    const builtin = err instanceof RegoError && (err.code === CODES.evalType || err.code === CODES.evalBuiltin);
+    if (!builtin) throw err;
+    env.ctx.builtinErrors.push(err);
+    if (env.ctx.strict) throw err;
   }
   if (defined || rule.else === null) return;
-  const chain = landedRule('else', 'values') ?? firstBranch;
-  for (const value of chain(rule, env, args, accepts)) if (accepts(value)) yield value;
+  const chain = landedRule('else', 'entries');
+  if (chain !== undefined) {
+    for (const pair of chain(rule, env, args, accepts)) yield pair;
+    return;
+  }
+  for (const value of firstBranch(rule, env)) {
+    if (accepts(value)) yield [value, rule.else];
+  }
 }
 
 /** The value of `ruleSet`'s default under `ctx`, or undefined. */
@@ -94,10 +111,10 @@ function conflicting(rules, ctx, valuesOf) {
   ctx.strict = false;
   try {
     for (const rule of rules) {
-      for (const value of valuesOf(rule)) {
+      for (const [value, from] of valuesOf(rule)) {
         if (found.length > 0 && equal(value, found[0].value)) continue;
         if (found.length === LISTED) return { found, more: true };
-        found.push({ value, rule });
+        found.push({ value, rule: from });
         if (found.length > 1) break;
       }
     }
@@ -117,14 +134,14 @@ function conflictError(what, { found, more }) {
 
 /**
  * The one value of `ruleSet`'s definitions under `ctx`, or undefined when none gives any. `valuesOf(rule)` iterates
- * the values of a definition. Definitions that disagree are an eval_conflict_error: `what` (the rule or function),
+ * the [value, rule] pairs of a definition. Definitions that disagree are an eval_conflict_error: `what` (the rule or function),
  * then each value that takes part and the place of the rule that gives it.
  */
 export function agreedValue(ruleSet, what, ctx, valuesOf) {
   const settled = settledByFirst(ruleSet.rules);
   let agreed;
   for (const rule of ruleSet.rules) {
-    for (const value of valuesOf(rule)) {
+    for (const [value] of valuesOf(rule)) {
       if (settled) return value;
       if (agreed === undefined) agreed = value;
       else if (!equal(value, agreed)) throw conflictError(what, conflicting(ruleSet.rules, ctx, valuesOf));

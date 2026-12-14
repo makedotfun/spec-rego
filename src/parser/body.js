@@ -102,7 +102,11 @@ export function parseLiteralImpl(p) {
       p.fail(`unexpected ${after.type === 'eof' ? 'eof' : JSON.stringify(after.value)} token after "${start.value}"`);
     }
   }
-  const litFn = syntaxOf('literal', key);
+  // A keyword that starts a ref — `not.foo`, `some.foo`, `every.foo` — is a term, not
+  // the literal the keyword names: only dispatch to the literal table when no `.` follows.
+  const refHead = start.type === 'keyword' && DANGLING_KEYWORDS.has(start.value)
+    && p.peek(1).value === '.' && !p.peek(1).nl;
+  const litFn = refHead ? undefined : syntaxOf('literal', key);
   let lit;
   if (litFn !== undefined) {
     const mark = p.mark();

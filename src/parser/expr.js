@@ -228,7 +228,14 @@ function isScalarToken(tok) {
 
 function parseOperand(p) {
   const tok = p.peek();
-  if (isScalarToken(tok)) return parseScalar(p, tok);
+  if (isScalarToken(tok)) {
+    // `true.foo`, `false.foo` and `null.foo` are refs, not scalars: the keyword names
+    // the rule, as every other keyword followed by `.` does in the ident branch below.
+    if (tok.type === 'keyword' && p.peek(1).value === '.' && p.peek(1).start === tok.end) {
+      return parseIdentOperand(p, tok);
+    }
+    return parseScalar(p, tok);
+  }
   if (tok.type === 'keyword' && tok.value === 'contains' && p.peek(1).value === '(' && p.peek(1).start === tok.end) {
     return parseIdentOperand(p, { ...tok, type: 'ident' });
   }

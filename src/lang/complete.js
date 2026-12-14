@@ -13,6 +13,7 @@
 import { Env } from '../core/env.js';
 import { CODES, RegoError, regoError } from '../core/errors.js';
 import { evalBody, evaluate } from '../core/eval.js';
+import { landedRule } from '../core/landed.js';
 import { defineRule } from '../core/registry.js';
 import { refPathText, textOfCapped } from '../core/text.js';
 import { equal, keyOf } from '../core/value.js';
@@ -51,21 +52,29 @@ function guarded(ctx, run) {
   }
 }
 
-// The values one definition gives, in evaluation order. `chained` says this definition is
-// itself an else, whose own chain belongs to the else leaf rather than to this one.
+// The [value, rule] pairs one definition gives, in evaluation order: the rule itself
+// answers each pair it gives, an else branch answers its own. `chained` says this
+// definition is itself an else, whose own chain belongs to the else leaf rather than to
+// this one. A definition whose body holds but whose head value gives nothing — an
+// undefined value, or a builtin's failure set aside — falls through to its else chain
+// exactly as one whose body never holds: what matters is that no value was given.
 function definitionValues(rule, ctx, chained = false) {
   const found = [];
-  let bodyHeld = false;
   guarded(ctx, () => {
     for (const env of evalBody(rule.body, Env.of(ctx))) {
-      bodyHeld = true;
-      if (rule.value === null) found.push(true);
+      if (rule.value === null) found.push([true, rule]);
       else guarded(ctx, () => {
-        for (const pair of evaluate(rule.value, env)) found.push(pair[0]);
+        for (const pair of evaluate(rule.value, env)) found.push([pair[0], rule]);
       });
     }
   });
-  if (!bodyHeld && !chained && rule.else !== null) return definitionValues(rule.else, ctx, true);
+  if (found.length > 0 || rule.else === null) return found;
+  const chain = chained ? undefined : landedRule('else', 'entries');
+  if (chain !== undefined) {
+    for (const pair of chain(rule, Env.of(ctx), null)) found.push(pair);
+    return found;
+  }
+  if (!chained) return definitionValues(rule.else, ctx, true);
   return found;
 }
 
@@ -81,17 +90,18 @@ function conflictError(rs, first, differing) {
 function fallback(rs, ctx) {
   const dflt = rs.default;
   const usable = dflt !== null && rs.rules.length > 0 && dflt.value !== null && dflt.assign;
-  return usable ? definitionValues(dflt, ctx)[0] : undefined;
+  const pair = usable ? definitionValues(dflt, ctx)[0] : undefined;
+  return pair === undefined ? undefined : pair[0];
 }
 
 function computeOne(rs, ctx) {
   const per = rs.rules.map((rule) => ({ rule, values: definitionValues(rule, ctx) }));
   const answering = per.find((entry) => entry.values.length > 0);
   if (answering === undefined) return fallback(rs, ctx);
-  const first = { rule: answering.rule, value: answering.values[0] };
-  const differing = per.flatMap(({ rule, values }) => {
-    const value = values.find((v) => !equal(v, first.value));
-    return value === undefined ? [] : [{ rule, value }];
+  const first = { rule: answering.values[0][1], value: answering.values[0][0] };
+  const differing = per.flatMap(({ values }) => {
+    const pair = values.find(([value]) => !equal(value, first.value));
+    return pair === undefined ? [] : [{ rule: pair[1], value: pair[0] }];
   });
   if (differing.length > 0) throw conflictError(rs, first, differing);
   return first.value;

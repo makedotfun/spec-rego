@@ -103,8 +103,18 @@ function parseRuleBody(p) {
   return { body: [p.parseLiteral()], hasBody: true };
 }
 
+// Whether the `else` at the parser's current place starts an else chain: what follows
+// it must be able to start one (`:=`, `=`, or `if`). An `else` followed by anything
+// else — the `.` of the next rule's keyword head, for instance — is that rule, not a
+// chain, and must be left for the module loop to read as one.
+function elseChainStarts(p) {
+  if (!p.at('else')) return false;
+  const after = p.peek(1).value;
+  return after === ':=' || after === '=' || after === 'if';
+}
+
 function parseElseChain(p, baseRule, moduleIndex) {
-  if (!p.at('else')) return null;
+  if (!elseChainStarts(p)) return null;
   const start = p.next();
   let assign = false;
   let value = null;
@@ -127,6 +137,7 @@ function parseElseChain(p, baseRule, moduleIndex) {
     body,
     else: null,
     module: moduleIndex,
+    line: start.line,
   };
   elseRule.else = parseElseChain(p, baseRule, moduleIndex);
   return elseRule;
@@ -186,7 +197,12 @@ function parseDefaultRule(p, start, moduleIndex) {
 
 function parseRule(p, moduleIndex) {
   const start = p.peek();
-  if (p.accept('default')) return parseDefaultRule(p, start, moduleIndex);
+  // `default.foo` is a rule head, not a default rule: only `default` followed by
+  // something else starts one.
+  if (p.at('default') && !(p.peek(1).value === '.' && !p.peek(1).nl)) {
+    p.next();
+    return parseDefaultRule(p, start, moduleIndex);
+  }
   const ref = parseRuleHeadRef(p);
   let args = null;
   if (p.at('(') && !p.peek().nl) {
@@ -211,7 +227,7 @@ function parseRule(p, moduleIndex) {
   if (args === null && !hasContains && value === null && !hasBody) {
     p.fail('var cannot be used for rule name');
   }
-  if (p.at('else') && (!hasBody || (classified.kind !== 'complete' && classified.kind !== 'function'))) {
+  if (elseChainStarts(p) && (!hasBody || (classified.kind !== 'complete' && classified.kind !== 'function'))) {
     p.fail(
       classified.kind === 'complete' || classified.kind === 'function'
         ? 'unexpected else keyword'
@@ -242,7 +258,9 @@ export function parseModuleImpl(p, moduleIndex) {
   const imports = [];
   const rules = [];
   while (!p.at('eof')) {
-    if (p.at('import')) imports.push(parseImport(p, p.logic));
+    // `import.foo` is a rule head, not an import: only `import` followed by something
+    // else starts one.
+    if (p.at('import') && !(p.peek(1).value === '.' && !p.peek(1).nl)) imports.push(parseImport(p, p.logic));
     else rules.push(parseRule(p, moduleIndex));
   }
   return {
