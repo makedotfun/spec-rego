@@ -184,3 +184,33 @@ test('non-strict and strict div-by-zero across function heads, bodies, and multi
     );
   }
 });
+
+test('constant-head early exit stops before later failing bindings on plain, else, and function rules', () => {
+  const plain = 'package test\np if { x = [1, 0][_]; _ = 1 / x }';
+  assert.equal(evalP(plain, 'data.test.p', { strict: true }), true);
+
+  const plainFailFirst = 'package test\np if { x = [0, 1][_]; _ = 1 / x }';
+  assert.throws(
+    () => rego({ modules: [plainFailFirst], query: 'data.test.p', strict: true }),
+    (err) => err instanceof RegoError && err.code === 'eval_builtin_error',
+  );
+
+  const elseTrue = 'package test\np if { x = [1, 0][_]; _ = 1 / x } else := true';
+  assert.equal(evalP(elseTrue, 'data.test.p', { strict: true }), true);
+
+  const elseFalse = 'package test\np if { x = [1, 0][_]; _ = 1 / x } else := false';
+  assert.equal(evalP(elseFalse), true);
+  assert.throws(
+    () => rego({ modules: [elseFalse], query: 'data.test.p', strict: true }),
+    (err) => err instanceof RegoError && err.code === 'eval_builtin_error',
+  );
+
+  const fnElseTrue = 'package test\nf(xs) if { x = xs[_]; _ = 1 / x } else := true\np := f([1, 0])';
+  assert.equal(evalP(fnElseTrue, 'data.test.p', { strict: true }), true);
+
+  const fnElseTrueFailFirst = 'package test\nf(xs) if { x = xs[_]; _ = 1 / x } else := true\np := f([0, 1])';
+  assert.throws(
+    () => rego({ modules: [fnElseTrueFailFirst], query: 'data.test.p', strict: true }),
+    (err) => err instanceof RegoError && err.code === 'eval_builtin_error',
+  );
+});

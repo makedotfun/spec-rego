@@ -7,7 +7,7 @@
 
 import { anyValue, defaultValue } from '../core/definitions.js';
 import { Env } from '../core/env.js';
-import { CODES, RegoError, regoError } from '../core/errors.js';
+import { CODES, InternalError, RegoError, regoError } from '../core/errors.js';
 import { evalLiteral, evaluate, intercept, match } from '../core/eval.js';
 import { defineRule, ruleOf } from '../core/registry.js';
 import { nodeAt } from '../core/rule-tree.js';
@@ -64,18 +64,16 @@ function* evalBranchBody(body, env, guardCtx, from = 0) {
   }
 }
 
-// Evaluates a single rule branch, isolating per-binding non-strict builtin errors from sibling
-// bindings and falling through only when zero accepted values remain.
-function runBranch(branch, env, guardCtx) {
-  const values = [];
+// Yields one branch's head values lazily so constant-head early exit stops at the first binding,
+// isolating per-binding non-strict builtin errors from sibling bindings.
+function* runBranch(branch, env, guardCtx) {
   for (const bodyEnv of evalBranchBody(branch.body, env, guardCtx)) {
     if (branch.value === null) {
-      values.push(true);
+      yield true;
     } else {
-      for (const [val] of safeStep(evaluate(branch.value, bodyEnv), guardCtx)) values.push(val);
+      for (const [val] of safeStep(evaluate(branch.value, bodyEnv), guardCtx)) yield val;
     }
   }
-  return values;
 }
 
 function lineOffset(source, targetLine) {
@@ -152,10 +150,8 @@ function settledByFirst(rules) {
   return first !== undefined && rules.every(same);
 }
 
-function computeComplete(rs, ctx) {
+function resolveAgreed(rs, ctx, msg, valuesOf) {
   const early = settledByFirst(rs.rules);
-  const msg = `rule ${refPathText(rs.path)} produced conflicting values`;
-  const valuesOf = (r) => chainBranchEntries(taggedChain(r, ctx.program), Env.of(ctx), anyValue, ctx);
   let agreed;
   for (const rule of rs.rules) {
     for (const [value] of valuesOf(rule)) {
@@ -165,6 +161,12 @@ function computeComplete(rs, ctx) {
     }
   }
   return agreed;
+}
+
+function computeComplete(rs, ctx) {
+  const msg = `rule ${refPathText(rs.path)} produced conflicting values`;
+  const valuesOf = (r) => chainBranchEntries(taggedChain(r, ctx.program), Env.of(ctx), anyValue, ctx);
+  return resolveAgreed(rs, ctx, msg, valuesOf);
 }
 
 function resolveDeferred(queue, target) {
@@ -223,13 +225,7 @@ function callElseFunction(ruleSet, args, env, accepts = anyValue) {
         }
       })();
     };
-    let agreed;
-    for (const rule of ruleSet.rules) {
-      for (const [value] of valuesOf(rule)) {
-        if (agreed === undefined) agreed = value;
-        else if (!equal(value, agreed)) throw conflictError(ruleSet, ctx, msg, valuesOf);
-      }
-    }
+    const agreed = resolveAgreed(ruleSet, ctx, msg, valuesOf);
     const answer = agreed === undefined ? defaultValue(ruleSet, ctx) : agreed;
     return answer === undefined ? [] : [answer];
   } finally {
@@ -253,15 +249,19 @@ function* evalElseFnCall(call, ruleSet, env) {
 defineRule('else', { values: elseValues, entries: elseEntries });
 
 const completeRule = ruleOf('complete');
-if (completeRule && typeof completeRule === 'object') completeRule.value = completeWithElse;
+if (!completeRule || typeof completeRule !== 'object') {
+  throw new InternalError('L017-else requires L007-complete');
+}
+completeRule.value = completeWithElse;
 
 const fnRule = ruleOf('function');
-if (fnRule && typeof fnRule === 'object' && typeof fnRule.call === 'function') {
-  const baseCall = fnRule.call;
-  fnRule.call = (ruleSet, args, env) => (ruleSet.rules.some((r) => r.else !== null)
-    ? callElseFunction(ruleSet, args, env)
-    : baseCall(ruleSet, args, env));
+if (!fnRule || typeof fnRule !== 'object' || typeof fnRule.call !== 'function') {
+  throw new InternalError('L017-else requires L011-functions');
 }
+const baseCall = fnRule.call;
+fnRule.call = (ruleSet, args, env) => (ruleSet.rules.some((r) => r.else !== null)
+  ? callElseFunction(ruleSet, args, env)
+  : baseCall(ruleSet, args, env));
 
 intercept('node', 'Call', (call, env, next) => {
   if (call.target?.kind !== 'function') return next();
