@@ -42,10 +42,20 @@ export const anyValue = () => true;
  */
 export function* definitionValues(rule, env, args = null, accepts = anyValue) {
   let defined = false;
-  for (const value of headValues(rule, env)) {
-    if (!accepts(value)) continue;
-    defined = true;
-    yield value;
+  try {
+    for (const value of headValues(rule, env)) {
+      if (!accepts(value)) continue;
+      defined = true;
+      yield value;
+    }
+  } catch (err) {
+    // A builtin error on the way leaves the definition silent, so its else chain is
+    // still asked; strict, the error is the answer, as everywhere else.
+    const builtin = err instanceof RegoError
+      && (err.code === CODES.evalType || err.code === CODES.evalBuiltin);
+    if (!builtin) throw err;
+    env.ctx.builtinErrors.push(err);
+    if (env.ctx.strict) throw err;
   }
   if (defined || rule.else === null) return;
   const chain = landedRule('else', 'values') ?? firstBranch;

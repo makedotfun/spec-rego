@@ -13,10 +13,13 @@ export const KEYWORDS = Object.freeze([
 /** The keywords a module turns on by `import rego.v2`, `import future.keywords.and` or `import future.keywords.or`. */
 export const LOGIC_KEYWORDS = Object.freeze(['and', 'or']);
 
-/** The punctuation tokens, longest first, so a lexer that takes the first match takes the longest. */
+/**
+ * The punctuation tokens, longest first, so a lexer that takes the first match takes the longest. The ones a
+ * ref-headed keyword can stand next to (`:=`, `==`, `=`, `{`, `(`, `.`, `:`) are absent: L017-else lexes them
+ * through the registry's lexeme table, so tokenizing a source notes its ref-headed keywords (below) first.
+ */
 export const PUNCTUATION = Object.freeze([
-  ':=', '==', '!=', '<=', '>=', '=', '<', '>', '+', '-', '*', '/', '%', '&', '|', '{', '}', '[', ']', '(', ')', '.', ',',
-  ';', ':',
+  '!=', '<=', '>=', '<', '>', '+', '-', '*', '/', '%', '&', '|', '}', '[', ']', ')',
 ]);
 
 /**
@@ -49,10 +52,31 @@ export const UNIFY = infixBuiltin('=');
 export const ROOT_DOCUMENTS = Object.freeze(['data', 'input']);
 
 /**
+ * `default`, `else` and `import` head a ref when a `.` stands against them (`default.foo := 1` is a rule, not a
+ * default rule; `else.foo` after a rule is the next rule, not its chain), and are keywords otherwise. The parser
+ * core asks tokenKey for the token alone, with no lookahead, so the ends of the ref-headed spellings in the source
+ * being parsed are noted here while it tokenizes (L017-else's lexemes call this), and tokenKey answers `ident` for
+ * exactly those tokens. A spelling inside a string or comment notes an offset no token ends at, so it answers
+ * nothing.
+ */
+const REF_HEAD_WORDS = new Set(['default', 'else', 'import']);
+const refHeadEnds = new Set();
+
+/** Notes the ref-headed `default`/`else`/`import` spellings of `source`, replacing the previous source's. */
+export function noteRefHeadKeywords(source) {
+  refHeadEnds.clear();
+  for (const match of source.matchAll(/\b(default|else|import)\.(?=[A-Za-z_])/g)) {
+    refHeadEnds.add(match.index + match[1].length);
+  }
+}
+
+/**
  * The key `token`'s syntax is registered under (core/registry.js): its text for `punct` and `keyword` tokens, else
- * its type. The empty set `set()`, three tokens, is the parser core's to spot: its term key is `set()`.
+ * its type; a ref-headed `default`/`else`/`import` (above) keys as `ident`. The empty set `set()`, three tokens,
+ * is the parser core's to spot: its term key is `set()`.
  */
 export function tokenKey(token) {
+  if (token.type === 'keyword' && REF_HEAD_WORDS.has(token.value) && refHeadEnds.has(token.end)) return 'ident';
   if (token.type === 'punct' || token.type === 'keyword') return token.value;
   return token.type;
 }

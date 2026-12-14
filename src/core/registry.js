@@ -26,10 +26,21 @@ export const STAGES = Object.freeze([
 const TABLES = ['lexeme', ...SYNTAX_TABLES, 'node', 'match', 'special', 'builtin', 'rule', 'hook', 'stage'];
 const tables = new Map(TABLES.map((t) => [t, new Map()]));
 
+const isStub = (entry) => typeof entry === 'function' && entry.name === 'stub';
+
 function define(table, key, entry) {
   const map = tables.get(table);
   if (map === undefined) throw new InternalError(`no registry table ${table}`);
-  if (map.has(key)) throw new InternalError(`${table} ${key} is defined twice`);
+  if (map.has(key)) {
+    // A leaf that answers a form another leaf's stub would refuse (a keyword-headed ref
+    // is L017-else's, though `some`/`not`/`every` are their own leaves') registers the
+    // real entry over the stub, in whichever order the modules load; two real entries
+    // for one key are still a wiring bug.
+    if (isStub(entry) && !isStub(map.get(key))) return;
+    if (!isStub(map.get(key)) || isStub(entry)) {
+      throw new InternalError(`${table} ${key} is defined twice`);
+    }
+  }
   const callable = typeof entry === 'function' || (entry !== null && typeof entry === 'object');
   if (!callable) throw new InternalError(`${table} ${key}: not a function`);
   map.set(key, entry);
@@ -52,8 +63,18 @@ export function defineSyntax(table, key, parse) {
   define(table, key, parse);
 }
 
-/** The parse function under `key` in `table`, or undefined. */
-export const syntaxOf = (table, key) => read(table, key);
+/**
+ * The parse function under `key` in `table`, or undefined. A `ref-head:<key>` entry in
+ * the literal table (L017-else's keyword-headed refs, `false.foo`) takes the literal
+ * only when a `.` stands against the keyword; every other form stays the key's own.
+ */
+export const syntaxOf = (table, key) => {
+  const own = read(table, key);
+  if (table !== 'literal' || own === undefined) return own;
+  const refHead = read(table, `ref-head:${key}`);
+  if (refHead === undefined) return own;
+  return (p, tok) => (p.at('.') && p.adjacent() ? refHead(p, tok) : own(p, tok));
+};
 
 /** Registers the evaluator of AST nodes of `kind`. */
 export const defineNode = (kind, evaluate) => define('node', kind, evaluate);
