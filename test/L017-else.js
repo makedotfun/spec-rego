@@ -113,4 +113,23 @@ test('complete else works with default fallback and detects recursive cycle acro
     () => rego({ modules: [recursive], query: 'data.test.p' }),
     (err) => err instanceof RegoError && err.code === 'rego_recursion_error',
   );
+
+  const fnDivZeroHead = `
+    package test
+    f(x) := 1 / 0 if { true } else := 2
+    p := f(1)
+  `;
+  assert.equal(evalP(fnDivZeroHead), 2);
+  assert.equal(evalP(fnDivZeroHead, 'data.test.f(1)'), 2);
+  assert.throws(
+    () => rego({ modules: [fnDivZeroHead], query: 'data.test.p', strict: true }),
+    (err) => err instanceof RegoError && err.code === 'eval_builtin_error',
+  );
+
+  const fnDivZeroBodyOut = `
+    package test
+    f(x) := 1 if { _ = 1 / 0 } else := 2
+    p if { f(1, 2) }
+  `;
+  assert.equal(evalP(fnDivZeroBodyOut), true);
 });

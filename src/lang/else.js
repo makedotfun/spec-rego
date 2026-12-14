@@ -107,7 +107,7 @@ function* chainBranchEntries(chain, env, accepts, guardCtx) {
 
 function* elseEntries(rule, env, _args = null, accepts = anyValue) {
   const chain = taggedChain(rule, env.ctx.program).slice(1);
-  yield* chainBranchEntries(chain, env, accepts, null);
+  yield* chainBranchEntries(chain, env, accepts, env.ctx);
 }
 
 function* elseValues(rule, env, args = null, accepts = anyValue) {
@@ -195,7 +195,7 @@ function callElseFunction(ruleSet, args, env, accepts = anyValue) {
       const chain = taggedChain(rule, ctx.program);
       return (function* () {
         for (const matched of matchAll(rule.args ?? [], args, 0, Env.of(ctx))) {
-          yield* chainBranchEntries(chain, matched, accepts, null);
+          yield* chainBranchEntries(chain, matched, accepts, ctx);
         }
       })();
     };
