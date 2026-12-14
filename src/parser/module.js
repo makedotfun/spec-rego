@@ -1,7 +1,7 @@
 // Module, package, import and rule parsing for L003-parser.
 
 import { LOGIC_KEYWORDS } from '../core/syntax.js';
-import { parseCallArgs, parseRefSuffixes } from './expr.js';
+import { parseCallArgs, refFromHead } from './expr.js';
 
 const LOGIC_SET = new Set(LOGIC_KEYWORDS);
 
@@ -54,9 +54,7 @@ function parseImport(p, logic) {
   if (!IMPORT_HEADS.has(headTok.value)) {
     p.fail(`unexpected import path, must begin with one of: {data, future, input, rego}, got: ${headTok.value}`);
   }
-  p.next();
-  const base = { kind: 'Ref', text: headTok.text, head: { kind: 'Var', name: headTok.value, text: headTok.text }, path: [] };
-  const path = parseRefSuffixes(p, base, headTok, false);
+  const path = refFromHead(p, headTok);
   let alias = null;
   if (p.accept('as')) {
     const a = p.peek();
@@ -68,14 +66,19 @@ function parseImport(p, logic) {
   return { kind: 'Import', text: p.text(start), path, alias };
 }
 
+// L018-ref-heads: a keyword names a rule when a ref continuation follows it on the same
+// line (`.` or an adjacent `[`); without one it is the keyword it spells.
+function isRefContinuation(p) {
+  const after = p.peek(1);
+  return (after.value === '.' && !after.nl) || (after.value === '[' && after.start === p.peek().end);
+}
+
 function parseRuleHeadRef(p) {
   const start = p.peek();
-  if (start.type !== 'ident' && !(start.type === 'keyword' && p.peek(1).value === '.' && !p.peek(1).nl)) {
+  if (start.type !== 'ident' && !(start.type === 'keyword' && isRefContinuation(p))) {
     p.fail('expected rule name');
   }
-  p.next();
-  const base = { kind: 'Ref', text: start.text, head: { kind: 'Var', name: start.value, text: start.text }, path: [] };
-  return parseRefSuffixes(p, base, start, false);
+  return refFromHead(p, start);
 }
 
 function classifyRule(ref, args, hasContains) {
@@ -95,16 +98,30 @@ function classifyRule(ref, args, hasContains) {
 }
 
 function parseRuleBody(p) {
-  if (!p.accept('if')) {
+  // L018-ref-heads: the `if` that opens a body is not the `if` that opens the next rule's
+  // keyword head (`if.foo`, `if[0]`); a body `if` is never followed by a ref continuation.
+  const bodyIf = p.at('if') && !isRefContinuation(p);
+  if (!bodyIf) {
     if (p.at('{')) p.fail('rule body requires "if" keyword in Rego v1');
     return { body: [], hasBody: false };
   }
+  p.next();
   if (p.accept('{')) return { body: p.parseBody('}'), hasBody: true };
   return { body: [p.parseLiteral()], hasBody: true };
 }
 
+function isElseChain(p) {
+  // L018-ref-heads: an `else` opens a chain only when a chain follows it (`:=`, `=`,
+  // `if`, `{`); an `else` that opens the next rule's keyword head (`else.foo`, `else[0]`)
+  // is not a chain.
+  if (!p.at('else')) return false;
+  if (isRefContinuation(p)) return false;
+  const after = p.peek(1);
+  return after.value === ':=' || after.value === '=' || after.value === 'if' || after.value === '{';
+}
+
 function parseElseChain(p, baseRule, moduleIndex) {
-  if (!p.at('else')) return null;
+  if (!isElseChain(p)) return null;
   const start = p.next();
   let assign = false;
   let value = null;
@@ -163,7 +180,12 @@ function parseDefaultRule(p, start, moduleIndex) {
   } else if (p.accept('=')) {
     value = p.parseTerm(0);
   }
-  if (p.at('if') || p.at('{') || p.at('contains') || p.at('else')) {
+  // L018-ref-heads: a default rule cannot have a body, contains, or else — but a following
+  // keyword that opens the next rule's keyword head (`contains.foo`, `if[0]`) is that rule,
+  // not this one's continuation.
+  const next = p.peek();
+  const nextIsHead = next.type === 'keyword' && isRefContinuation(p);
+  if (p.at('{') || ((p.at('if') || p.at('contains') || p.at('else')) && !nextIsHead)) {
     p.fail('default rule cannot have a body, contains, or else');
   }
   const forbidden = value !== null ? termHasForbidden(value) : null;
@@ -186,7 +208,13 @@ function parseDefaultRule(p, start, moduleIndex) {
 
 function parseRule(p, moduleIndex) {
   const start = p.peek();
-  if (p.accept('default')) return parseDefaultRule(p, start, moduleIndex);
+  // L018-ref-heads: a leading `default` opens a default rule only when it is not the first
+  // segment of a keyword rule head (`default.foo`, `default[0]` name rules).
+  const isDefault = p.at('default') && !isRefContinuation(p);
+  if (isDefault) {
+    p.next();
+    return parseDefaultRule(p, start, moduleIndex);
+  }
   const ref = parseRuleHeadRef(p);
   let args = null;
   if (p.at('(') && !p.peek().nl) {
@@ -211,7 +239,7 @@ function parseRule(p, moduleIndex) {
   if (args === null && !hasContains && value === null && !hasBody) {
     p.fail('var cannot be used for rule name');
   }
-  if (p.at('else') && (!hasBody || (classified.kind !== 'complete' && classified.kind !== 'function'))) {
+  if (isElseChain(p) && (!hasBody || (classified.kind !== 'complete' && classified.kind !== 'function'))) {
     p.fail(
       classified.kind === 'complete' || classified.kind === 'function'
         ? 'unexpected else keyword'
@@ -242,7 +270,9 @@ export function parseModuleImpl(p, moduleIndex) {
   const imports = [];
   const rules = [];
   while (!p.at('eof')) {
-    if (p.at('import')) imports.push(parseImport(p, p.logic));
+    // L018-ref-heads: an `import` opens an import only when a path head follows it
+    // (`import data.…`); `import.foo` names a rule.
+    if (p.at('import') && p.peek(1).type === 'ident') imports.push(parseImport(p, p.logic));
     else rules.push(parseRule(p, moduleIndex));
   }
   return {

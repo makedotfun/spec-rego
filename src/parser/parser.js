@@ -16,6 +16,9 @@ class Parser {
     this.wildcardCount = 0;
     this.logic = new Set();
     this.validating = 0;
+    // L018-ref-heads: armed by parseExprLiteral for the body literal's first term, read once
+    // by parseOperand: a keyword or scalar that names a rule is a ref head only there.
+    this.leadRef = false;
   }
 
   peek(n = 0) {

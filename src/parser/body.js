@@ -3,23 +3,26 @@
 import { CODES } from '../core/errors.js';
 import { syntaxOf } from '../core/registry.js';
 import { ASSIGN, UNIFY, tokenKey } from '../core/syntax.js';
-import { makeBuiltinRef, parseRefSuffixes, parseTermImpl, tryCommaIn } from './expr.js';
+import { makeBuiltinRef, parseTermImpl, refFromHead, tryCommaIn } from './expr.js';
 
 const DANGLING_KEYWORDS = new Set(['not', 'some', 'every']);
 
 function parseWithTarget(p) {
   const start = p.peek();
-  if (start.type !== 'ident' && !(start.type === 'keyword' && p.peek(1).value === '.')) {
+  // L018-ref-heads: a `with` target starts with an identifier, as OPA requires
+  // (`with with.foo as …` is a parse error, not a keyword-headed target).
+  if (start.type !== 'ident') {
     p.fail('expected ref after "with"');
   }
-  p.next();
-  const base = { kind: 'Ref', text: start.text, head: { kind: 'Var', name: start.value, text: start.text }, path: [] };
-  return parseRefSuffixes(p, base, start, false);
+  return refFromHead(p, start);
 }
 
 function parseWithModifiers(p) {
   const mods = [];
-  while (p.accept('with')) {
+  // L018-ref-heads: a `with` that opens the next literal's keyword head (`with.foo == "a"`)
+  // is not a modifier; a modifier's target starts with an identifier.
+  while (p.at('with') && p.peek(1).type === 'ident') {
+    p.next();
     const target = parseWithTarget(p);
     p.expect('as');
     const value = parseTermImpl(p, 0);
@@ -29,6 +32,9 @@ function parseWithModifiers(p) {
 }
 
 function parseExprLiteral(p, start) {
+  // L018-ref-heads: the literal's first term may be a keyword or scalar that names a rule
+  // (`true.foo == 1`, `as.foo == 1`); anywhere else such a head is a parse error in OPA.
+  p.leadRef = true;
   let term = tryCommaIn(p, parseTermImpl(p, 0));
   if (p.at('=') || p.at(':=')) {
     const op = p.next();
@@ -102,7 +108,11 @@ export function parseLiteralImpl(p) {
       p.fail(`unexpected ${after.type === 'eof' ? 'eof' : JSON.stringify(after.value)} token after "${start.value}"`);
     }
   }
-  const litFn = syntaxOf('literal', key);
+  // L018-ref-heads: a keyword followed by a ref continuation is a ref, not a keyword
+  // literal (`not.foo`, `some.foo`, `every[0]` name rules, they are not `not`/`some`/`every`).
+  const refHead = start.type === 'keyword' && (p.peek(1).value === '.' || p.peek(1).value === '[')
+    && p.peek(1).start === start.end;
+  const litFn = refHead ? undefined : syntaxOf('literal', key);
   let lit;
   if (litFn !== undefined) {
     const mark = p.mark();

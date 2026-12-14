@@ -7,6 +7,7 @@
 import { Env } from '../../core/env.js';
 import { CODES, notImplemented, regoError } from '../../core/errors.js';
 import { evalBody, evaluate } from '../../core/eval.js';
+import { ruleOf } from '../../core/registry.js';
 import { refPathText, textOfCapped } from '../../core/text.js';
 import { equal, isObject, keyOf, objectOf, setOf } from '../../core/value.js';
 
@@ -96,6 +97,14 @@ function evalRuleSet(rs, ctx) {
   if (rs.kind === 'function') notImplemented('L011-functions');
   if (rs.kind === 'set') return evalPartialSet(rs, ctx);
   if (rs.kind === 'object') return evalPartialObject(rs, ctx);
+  if (rs.kind === 'ref') {
+    // L018-ref-heads: the rule entry's value, reached when the cache has not already
+    // computed the rule set (the cache routes ref rule sets the same way).
+    const entry = ruleOf('ref');
+    if (entry !== null && typeof entry === 'object' && typeof entry.value === 'function') {
+      return entry.value(rs, ctx);
+    }
+  }
   if (rs.kind !== 'complete') notImplemented('L018-ref-heads');
   return evalComplete(rs, ctx);
 }

@@ -2,6 +2,7 @@
 
 import { writtenKey } from '../../compiler/modules.js';
 import { evaluate } from '../../core/eval.js';
+import { ruleOf } from '../../core/registry.js';
 import { isInteger, num, toBigInt } from '../../core/number.js';
 import { isArray, isNumber, isObject, isSet, isString } from '../../core/value.js';
 import { extentOf, mergeDocs, objectRuleLookup, ruleSetValue } from './rules.js';
@@ -92,21 +93,46 @@ function evalObjectLookup(rs, key, ctx) {
   return objectRuleLookup(rs, key, ctx);
 }
 
+// L018-ref-heads: the ref rule entry's lookup, when the leaf has landed (a seed stub has
+// no lookup, and the whole-value path below then answers with its not-implemented error).
+function refLookupEntry() {
+  const entry = ruleOf('ref');
+  return entry !== null && typeof entry === 'object' && typeof entry.lookup === 'function' ? entry : null;
+}
+
+function* walkChild(node, base, path, idx, k, e) {
+  const child = node.children.get(writtenKey(k));
+  const baseChild = base !== undefined ? baseStep(base, k) : undefined;
+  yield* walkData(path, idx + 1, child, baseChild, e);
+}
+
+// One ground segment over a rule set that answers per key (`ref` and `object` kinds):
+// a hit steps into its value, a miss steps into the tree node under that key.
+function* walkRuleLookup(node, base, path, idx, env, lookup) {
+  const seg = path[idx];
+  for (const [k, e] of evaluate(seg, env)) {
+    const hit = lookup(k, e.ctx);
+    if (hit !== undefined) yield* walkWithStep(hit, path, idx + 1, e, valueStep);
+    else yield* walkChild(node, base, path, idx, k, e);
+  }
+}
+
 function* walkRuleNode(node, base, path, idx, env) {
   const rs = node.rules;
+  if (rs.kind === 'ref' && idx < path.length) {
+    const seg = path[idx];
+    if (!(seg.kind === 'Var' && !env.isBound(seg.name))) {
+      const entry = refLookupEntry();
+      if (entry !== null) {
+        yield* walkRuleLookup(node, base, path, idx, env, (k, ctx) => entry.lookup(rs, k, ctx));
+        return;
+      }
+    }
+  }
   if (rs.kind === 'object' && idx < path.length) {
     const seg = path[idx];
     if (!(seg.kind === 'Var' && !env.isBound(seg.name))) {
-      for (const [k, e] of evaluate(seg, env)) {
-        const hit = evalObjectLookup(rs, k, e.ctx);
-        if (hit !== undefined) {
-          yield* walkWithStep(hit, path, idx + 1, e, valueStep);
-        } else {
-          const child = node.children.get(writtenKey(k));
-          const baseChild = base !== undefined ? baseStep(base, k) : undefined;
-          yield* walkData(path, idx + 1, child, baseChild, e);
-        }
-      }
+      yield* walkRuleLookup(node, base, path, idx, env, (k, ctx) => evalObjectLookup(rs, k, ctx));
       return;
     }
   }
@@ -114,15 +140,13 @@ function* walkRuleNode(node, base, path, idx, env) {
   if (ruleVal !== undefined) yield* walkWithStep(ruleVal, path, idx, env, valueStep);
 }
 
-// A variable segment over a merged or nested-package node iterates the base document only;
-// over a flat rule package it iterates the package document.
+// A variable segment over a node without a rule set iterates the node's document: the base
+// document merged under the virtual extent, as OPA does (a conflict on one branch then
+// raises, and a clean branch yields its keys, base and virtual alike).
+// L018-ref-heads: this is the path a variable query over a ref document's branches takes
+// once the ground prefix is consumed (`data.test.p[k]` over `p.a`, `p.b.c`).
 function* walkUnboundNext(node, base, path, idx, env) {
-  const nested = [...node.children.values()].some((c) => c.rules === null && c.children.size > 0);
-  if (base !== undefined || nested) {
-    if (base !== undefined) yield* walkWithStep(base, path, idx, env, baseStep);
-    return;
-  }
-  const doc = extentOf(node, env.ctx);
+  const doc = base !== undefined ? mergeDocs(base, node, env.ctx) : extentOf(node, env.ctx);
   if (doc !== undefined) yield* walkWithStep(doc, path, idx, env, valueStep);
 }
 
@@ -153,9 +177,7 @@ export function* walkData(path, idx, node, base, env) {
     return;
   }
   for (const [k, e] of evaluate(path[idx], env)) {
-    const child = node.children.get(writtenKey(k));
-    const baseChild = base !== undefined ? baseStep(base, k) : undefined;
-    yield* walkData(path, idx + 1, child, baseChild, e);
+    yield* walkChild(node, base, path, idx, k, e);
   }
 }
 
@@ -185,6 +207,15 @@ export function dataAtGround(path, env) {
       const rs = node.rules;
       if (rs.kind === 'object') {
         const hit = evalObjectLookup(rs, path[i], env.ctx);
+        if (hit !== undefined) return stepGroundValue(hit, path, i + 1);
+      } else if (rs.kind === 'ref') {
+        // L018-ref-heads: one ground key asks only for that key's subtree.
+        const entry = refLookupEntry();
+        if (entry === null) {
+          const rv = evalRuleValue(rs, env.ctx);
+          return stepGroundValue(rv, path, i);
+        }
+        const hit = entry.lookup(rs, path[i], env.ctx);
         if (hit !== undefined) return stepGroundValue(hit, path, i + 1);
       } else {
         const rv = evalRuleValue(rs, env.ctx);

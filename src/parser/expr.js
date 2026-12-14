@@ -7,9 +7,7 @@ import { INFIX, ROOT_DOCUMENTS, tokenKey } from '../core/syntax.js';
 
 const ROOT_SET = new Set(ROOT_DOCUMENTS);
 
-export function makeBuiltinRef(name) {
-  return { kind: 'Ref', text: name, head: { kind: 'Var', name, text: name }, path: [] };
-}
+export function makeBuiltinRef(name) { return { kind: 'Ref', text: name, head: { kind: 'Var', name, text: name }, path: [] }; }
 
 function asCallFn(node) {
   if (node.kind === 'Ref') return node;
@@ -96,6 +94,13 @@ export function parseRefSuffixes(p, base, startTok, allowCall) {
     }
   }
   return cur;
+}
+
+// A ref whose head is the token just peeked: consume it and parse its suffixes.
+export function refFromHead(p, start) {
+  p.next();
+  const base = { kind: 'Ref', text: start.text, head: { kind: 'Var', name: start.value, text: start.text }, path: [] };
+  return parseRefSuffixes(p, base, start, false);
 }
 
 function parseScalar(p, tok) {
@@ -206,9 +211,7 @@ function parseBraceTerm(p, tok) {
   return { kind: 'SetTerm', text: p.text(tok), items };
 }
 
-function parseCollection(p, tok) {
-  return tok.value === '[' ? parseArrayTerm(p, tok) : parseBraceTerm(p, tok);
-}
+function parseCollection(p, tok) { return tok.value === '[' ? parseArrayTerm(p, tok) : parseBraceTerm(p, tok); }
 
 function invokeTermSyntax(p, tok, termFn) {
   const mark = p.mark();
@@ -222,25 +225,32 @@ function invokeTermSyntax(p, tok, termFn) {
 }
 
 function isScalarToken(tok) {
-  return tok.type === 'number' || tok.type === 'string'
-    || (tok.type === 'keyword' && (tok.value === 'true' || tok.value === 'false' || tok.value === 'null'));
+  return tok.type === 'number' || tok.type === 'string' || (tok.type === 'keyword'
+    && (tok.value === 'true' || tok.value === 'false' || tok.value === 'null'));
+}
+
+// L018-ref-heads: a keyword or scalar that names a rule, followed by a ref continuation, is
+// a ref head only as the leading term of a body literal (`leadRef` armed, spent here).
+function headRefOperand(p, tok, leadRef) {
+  if (tok.type === 'keyword' && tok.value === 'contains' && p.peek(1).value === '(' && p.peek(1).start === tok.end) return parseIdentOperand(p, { ...tok, type: 'ident' });
+  if (!leadRef) return null;
+  const cont = (p.peek(1).value === '.' || p.peek(1).value === '[') && p.peek(1).start === tok.end;
+  if (!cont || tok.type !== 'keyword') return null;
+  return parseIdentOperand(p, tok.value === 'true' || tok.value === 'false' || tok.value === 'null' ? { ...tok, type: 'ident' } : tok);
 }
 
 function parseOperand(p) {
   const tok = p.peek();
+  const leadRef = p.leadRef === true;
+  p.leadRef = false;
+  const headRef = headRefOperand(p, tok, leadRef);
+  if (headRef !== null) return headRef;
   if (isScalarToken(tok)) return parseScalar(p, tok);
-  if (tok.type === 'keyword' && tok.value === 'contains' && p.peek(1).value === '(' && p.peek(1).start === tok.end) {
-    return parseIdentOperand(p, { ...tok, type: 'ident' });
-  }
   if (tok.type === 'punct' && tok.value === '-') return parseUnaryMinus(p, tok);
   if (tok.type === 'punct' && tok.value === '(') return parseParenOperand(p, tok);
-  if (tok.type === 'ident' || (tok.type === 'keyword' && p.peek(1).value === '.' && p.peek(1).start === tok.end)) {
-    return parseIdentOperand(p, tok);
-  }
+  if (tok.type === 'ident') return parseIdentOperand(p, tok);
   const termFn = syntaxOf('term', tokenKey(tok));
-  if (termFn !== undefined) {
-    return parseRefSuffixes(p, invokeTermSyntax(p, tok, termFn), tok, false);
-  }
+  if (termFn !== undefined) return parseRefSuffixes(p, invokeTermSyntax(p, tok, termFn), tok, false);
   p.fail(`unexpected token ${JSON.stringify(tok.text || tok.type)}`);
 }
 
@@ -262,8 +272,20 @@ export function parseTermImpl(p, minPower = 0) {
         p.reset(mark);
       }
     }
+    // L018-ref-heads: OPA reads `in` as membership only when a term follows it; when the
+    // next token cannot start a term (a rule head `in.foo` on the next line), it is not taken.
+    const beforeOp = p.mark();
     p.next();
-    const right = parseTermImpl(p, info.power + 1);
+    let right;
+    try {
+      right = parseTermImpl(p, info.power + 1);
+    } catch (err) {
+      if (tok.value === 'in' && err?.code === CODES.parse) {
+        p.reset(beforeOp);
+        break;
+      }
+      throw err;
+    }
     left = {
       kind: 'Call',
       text: p.text(start),

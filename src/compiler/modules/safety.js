@@ -32,6 +32,28 @@ export function groundPrefix(ref) {
   return out;
 }
 
+// L018-ref-heads: a rule's full head path as OPA names it (`data.test.p.q[x].r`): the node's
+// path, then the head segments past the node's ground prefix (a variable bracketed by name).
+export function ruleHeadPath(node, rule) {
+  let text = dotted(node.path);
+  for (const seg of rule.ref.path.slice(groundPrefix(rule.ref).length)) {
+    text += seg.kind === 'Var' ? `[${seg.name}]`
+      : seg.kind === 'Scalar' ? dotted([seg.value]).slice(4) : `[${seg.text ?? ''}]`;
+  }
+  return text;
+}
+
+// L018-ref-heads: the path OPA names for a mixed-kind rule set is the head of the first rule
+// that introduces a kind the earlier rules did not have (module order), or null.
+export function conflictingRulePath(node, rs) {
+  const seen = new Set();
+  for (const rule of rs.rules) {
+    if (seen.size > 0 && !seen.has(rule.kind)) return ruleHeadPath(node, rule);
+    seen.add(rule.kind);
+  }
+  return null;
+}
+
 export function ruleSetsInOrder(ordered, tree) {
   const sets = [];
   const seen = new Set();

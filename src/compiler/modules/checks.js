@@ -8,7 +8,8 @@ import { isNumber } from '../../core/value.js';
 import { checkCalls, checkDeclarations } from './calls.js';
 import { checkRefs } from './refs.js';
 import {
-  checkUnsafe, dotted, groundPrefix, nodeAt, patternVars, ruleSetsInOrder, segKey,
+  checkUnsafe, conflictingRulePath, dotted, groundPrefix, nodeAt, patternVars, ruleHeadPath,
+  ruleSetsInOrder, segKey,
 } from './safety.js';
 
 function walkTerm(node, visit) {
@@ -152,14 +153,17 @@ function checkConflicts(ordered, tree, errors) {
   for (const { node } of ruleSetsInOrder(ordered, tree)) {
     const rs = node.rules;
     const kinds = new Set(rs.kinds);
+    let path = null;
     if (rs.defaults.length === 1 && ![...kinds].every((k) => k === 'complete' || k === 'function')) {
-      errors.push({ code: CODES.type, message: `conflicting rules ${conflictPath(rs)} found` });
-      return;
+      // L018-ref-heads: a default mixed with another kind names that kind's rule, as OPA does.
+      const other = rs.rules.find((r) => r.kind !== 'complete' && r.kind !== 'function');
+      path = other !== undefined ? ruleHeadPath(node, other) : conflictPath(rs);
+    } else if (kinds.size > 1) {
+      path = conflictingRulePath(node, rs) ?? conflictPath(rs);
     }
-    if (kinds.size > 1) {
-      errors.push({ code: CODES.type, message: `conflicting rules ${conflictPath(rs)} found` });
-      return;
-    }
+    if (path === null) continue;
+    errors.push({ code: CODES.type, message: `conflicting rules ${path} found` });
+    return;
   }
 }
 
