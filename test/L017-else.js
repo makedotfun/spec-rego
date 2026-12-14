@@ -114,6 +114,28 @@ test('complete else works with default fallback and detects recursive cycle acro
     (err) => err instanceof RegoError && err.code === 'rego_recursion_error',
   );
 
+  const fnSelfRec = `
+    package test
+    f(x) := 1 if { false } else := f(x)
+    p := f(1)
+  `;
+  assert.throws(
+    () => rego({ modules: [fnSelfRec], query: 'data.test.p' }),
+    (err) => err instanceof RegoError && err.code === 'rego_recursion_error',
+  );
+
+  const ruleFnRec = `
+    package test
+    f(x) := 1 if { false } else := p
+    p := f(1)
+  `;
+  assert.throws(
+    () => rego({ modules: [ruleFnRec], query: 'data.test.p' }),
+    (err) => err instanceof RegoError && err.code === 'rego_recursion_error',
+  );
+});
+
+test('non-strict and strict div-by-zero across function heads, bodies, and multi-solution loops', () => {
   const fnDivZeroHead = `
     package test
     f(x) := 1 / 0 if { true } else := 2
@@ -132,4 +154,33 @@ test('complete else works with default fallback and detects recursive cycle acro
     p if { f(1, 2) }
   `;
   assert.equal(evalP(fnDivZeroBodyOut), true);
+
+  for (const xs of ['[0, 1]', '[1, 0]']) {
+    const completeMulti = `
+      package test
+      p := y if {
+        x = ${xs}[_]
+        y := 1 / x
+      } else := 5
+    `;
+    assert.equal(evalP(completeMulti), 1);
+    assert.throws(
+      () => rego({ modules: [completeMulti], query: 'data.test.p', strict: true }),
+      (err) => err instanceof RegoError && err.code === 'eval_builtin_error',
+    );
+
+    const fnMulti = `
+      package test
+      f(xs) := y if {
+        x = xs[_]
+        y := 1 / x
+      } else := 5
+      p := f(${xs})
+    `;
+    assert.equal(evalP(fnMulti), 1);
+    assert.throws(
+      () => rego({ modules: [fnMulti], query: 'data.test.p', strict: true }),
+      (err) => err instanceof RegoError && err.code === 'eval_builtin_error',
+    );
+  }
 });

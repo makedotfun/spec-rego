@@ -2,13 +2,13 @@
 //
 // Each branch in `rule.else -> ...` runs only when the branch before it yields no accepted value
 // (either its body fails or its value expression is undefined / rejected by a function call's output
-// constraint). Complete rules resolve dependencies iteratively via a Demand stack and report conflicts
-// against the exact branch line where each conflicting value originates.
+// constraint). Complete rules resolve dependencies iteratively via a DeferredRule worklist and report
+// conflicts against the exact branch line where each conflicting value originates.
 
 import { anyValue, defaultValue } from '../core/definitions.js';
 import { Env } from '../core/env.js';
 import { CODES, RegoError, regoError } from '../core/errors.js';
-import { evalBody, evaluate, intercept, match } from '../core/eval.js';
+import { evalLiteral, evaluate, intercept, match } from '../core/eval.js';
 import { defineRule, ruleOf } from '../core/registry.js';
 import { nodeAt } from '../core/rule-tree.js';
 import { argumentValues, conflictError, matchAll } from '../core/rule-values.js';
@@ -25,32 +25,56 @@ class DeferredRule {
   }
 }
 
-// Records non-strict builtin runtime errors inside a rule branch while letting rule conflicts and
-// DeferredRule control-flow exceptions propagate.
+function handleBuiltinErr(err, guardCtx) {
+  const recoverable = guardCtx !== null && err instanceof RegoError
+    && (err.code === CODES.evalType || err.code === CODES.evalBuiltin);
+  if (!recoverable) throw err;
+  guardCtx.builtinErrors.push(err);
+  if (guardCtx.strict) throw err;
+}
+
+// Consumes an evaluator iterable, treating recoverable non-strict builtin/type errors as that branch
+// attempt yielding no further results so remaining outer bindings keep running.
+function* safeStep(iterable, guardCtx) {
+  const it = iterable[Symbol.iterator]();
+  try {
+    while (true) {
+      let step;
+      try {
+        step = it.next();
+      } catch (err) {
+        handleBuiltinErr(err, guardCtx);
+        return;
+      }
+      if (step.done) return;
+      yield step.value;
+    }
+  } finally {
+    it.return?.();
+  }
+}
+
+function* evalBranchBody(body, env, guardCtx, from = 0) {
+  if (from === body.length) {
+    yield env;
+    return;
+  }
+  for (const e of safeStep(evalLiteral(body[from], env), guardCtx)) {
+    yield* evalBranchBody(body, e, guardCtx, from + 1);
+  }
+}
+
+// Evaluates a single rule branch, isolating per-binding non-strict builtin errors from sibling
+// bindings and falling through only when zero accepted values remain.
 function runBranch(branch, env, guardCtx) {
   const values = [];
-  const step = (fn) => {
-    try {
-      fn();
-    } catch (err) {
-      const recoverable = guardCtx !== null && err instanceof RegoError
-        && (err.code === CODES.evalType || err.code === CODES.evalBuiltin);
-      if (!recoverable) throw err;
-      guardCtx.builtinErrors.push(err);
-      if (guardCtx.strict) throw err;
+  for (const bodyEnv of evalBranchBody(branch.body, env, guardCtx)) {
+    if (branch.value === null) {
+      values.push(true);
+    } else {
+      for (const [val] of safeStep(evaluate(branch.value, bodyEnv), guardCtx)) values.push(val);
     }
-  };
-  step(() => {
-    for (const bodyEnv of evalBody(branch.body, env)) {
-      if (branch.value === null) {
-        values.push(true);
-      } else {
-        step(() => {
-          for (const [val] of evaluate(branch.value, bodyEnv)) values.push(val);
-        });
-      }
-    }
-  });
+  }
   return values;
 }
 
@@ -143,7 +167,7 @@ function computeComplete(rs, ctx) {
   return agreed;
 }
 
-function resolveDeferred(queue, state, target) {
+function resolveDeferred(queue, target) {
   const loopIdx = queue.indexOf(target);
   if (loopIdx < 0) {
     queue.push(target);
@@ -174,7 +198,7 @@ function completeWithElse(rs, ctx) {
           queue.pop();
         } catch (err) {
           if (!(err instanceof DeferredRule)) throw err;
-          resolveDeferred(queue, state, err.target);
+          resolveDeferred(queue, err.target);
         }
       }
     }
