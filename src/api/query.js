@@ -100,7 +100,9 @@ function* evalQuerySteps(query, idx, env, acc) {
     return;
   }
   for (const e of evalLiteral(lit, env)) {
-    yield* evalQuerySteps(query, idx + 1, e, [...acc, { text: lit.text, value: true }]);
+    // L022-some: a `some` declaration is not an expression, so it contributes no entry to the
+    // result's expressions (OPA omits it); `some ... in ...` and `every` do appear, as usual.
+    yield* evalQuerySteps(query, idx + 1, e, lit.kind === 'Some' ? acc : [...acc, { text: lit.text, value: true }]);
   }
 }
 

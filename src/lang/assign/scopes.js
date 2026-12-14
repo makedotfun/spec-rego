@@ -32,7 +32,7 @@ export class Scopes {
 
   /**
    * Declares the variable node `v` in the innermost scope under a name of its own: `how` is 'assigned' (a `:=`),
-   * 'declared' (a `some`, an `every`) or 'pattern' (a `some … in`), `site` the literal that declares it. It answers
+   * 'some' (a `some`), 'declared' (an `every`) or 'pattern' (a `some … in`), `site` the literal that declares it. It answers
    * OPA's message when the name is an argument of the rule whose body this is, else null.
    */
   declare(v, how, site) {
@@ -45,9 +45,11 @@ export class Scopes {
   }
 }
 
-/** The entries of the closed scope `scope` that a `some` or an `every` declared and no term under `roots` uses. */
+/** The entries of the closed scope `scope` that a `some` or an `every` declared and no term under `roots` uses.
+ *  A `some` variable is always reported, even `_` (OPA: `some _` is `declared var _ unused`); an `every`
+ *  variable named `_` is not (OPA lets `every _ in ...` stand). */
 export function unusedDeclarations(scope, roots) {
-  const declared = [...scope.values()].filter((entry) => entry.how === 'declared' && entry.source !== '_');
+  const declared = [...scope.values()].filter((entry) => (entry.how === 'declared' && entry.source !== '_') || entry.how === 'some');
   if (declared.length === 0) return [];
   const used = new Set();
   const sites = new Set(declared.map((entry) => entry.node));

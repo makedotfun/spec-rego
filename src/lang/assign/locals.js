@@ -231,7 +231,7 @@ class Locals {
 
   literal(node) {
     if (isAssignment(node)) this.assignment(node);
-    else if (node.kind === 'Some') node.vars.forEach((v) => this.declare(v, 'declared', node));
+    else if (node.kind === 'Some') node.vars.forEach((v) => this.declare(v, 'some', node));
     else if (node.kind === 'SomeIn') this.someIn(node);
     else if (node.kind === 'Every') this.every(node);
     else if (node.kind === 'And' || node.kind === 'Or') this.logical(node);
