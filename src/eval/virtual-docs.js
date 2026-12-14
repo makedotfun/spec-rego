@@ -44,6 +44,7 @@ function* delegateResolved(ref, prefix, restIdx, e) {
 }
 
 function* stepVirtual(ref, idx, node, base, env, prefix, next) {
+  if (node?.rules?.kind === 'function') return;
   if (node === undefined || node.rules !== null || idx === ref.path.length) {
     if (idx === 0) yield* next();
     else yield* delegateResolved(ref, prefix, idx, env);
@@ -63,7 +64,7 @@ function* stepVirtual(ref, idx, node, base, env, prefix, next) {
       yield* emitChild(ref, prefix, bKey, idx + 1, env.bind(seg.name, bKey));
     }
     for (const child of node.children.values()) {
-      if (seen.has(keyOf(child.key))) continue;
+      if (child.rules?.kind === 'function' || seen.has(keyOf(child.key))) continue;
       seen.add(keyOf(child.key));
       yield* emitChild(ref, prefix, child.key, idx + 1, env.bind(seg.name, child.key));
     }

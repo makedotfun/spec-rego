@@ -149,10 +149,37 @@ test('handles multi-valued segments, dynamic dispatch, and array base enumeratio
     ['sub', { a: 2, p: 1 }],
   ]);
 
-  const compositeUnbound = evalCanonical(
-    ['package test.sub\np := 1'],
-    'data.test[[x, y]]',
-    JSON.stringify({ test: { other: 2 } }),
+  const multiWithFn = evalCanonical(
+    ['package test\nf(x) := x\np := 1'],
+    'data.test[["f", "p"][_]]',
   );
-  assert.deepEqual(compositeUnbound, []);
+  assert.deepEqual(multiWithFn.map((r) => r.expressions[0].value), [1]);
+
+  const fnWithBase = evalCanonical(
+    ['package test\nf(x) := x\np := 1'],
+    'data.test[x]',
+    JSON.stringify({ test: { b: 2 } }),
+  );
+  assert.deepEqual(fnWithBase.map((r) => [r.bindings.x, r.expressions[0].value]), [
+    ['b', 2],
+    ['p', 1],
+  ]);
+
+  const fnWithSubpkg = evalCanonical(
+    ['package test\nf(x) := x\np := 1', 'package test.sub\nq := 3'],
+    'data.test[x]',
+  );
+  assert.deepEqual(fnWithSubpkg.map((r) => [r.bindings.x, r.expressions[0].value]), [
+    ['p', 1],
+    ['sub', { q: 3 }],
+  ]);
+
+  const emptyPkgs = evalCanonical(
+    ['package a\n', 'package b\n'],
+    'data[x]',
+  );
+  assert.deepEqual(emptyPkgs.map((r) => [r.bindings.x, r.expressions[0].value]), [
+    ['a', {}],
+    ['b', {}],
+  ]);
 });
