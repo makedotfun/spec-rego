@@ -22,60 +22,64 @@ function* baseEntries(base) {
 }
 
 const scalar = (value) => ({ kind: 'Scalar', value, text: '' });
+const delegated = new WeakSet();
 
-// Finds the first step where a `data` ref meets an unbound variable on an internal (rule-free) tree node
-// alongside base entries or nested virtual nodes; returns null when the standard lookup already handles it.
-function* findVirtualUnbound(path, idx, node, base, env, prefix) {
-  if (node === undefined || node.rules !== null || idx === path.length) return null;
-  const seg = path[idx];
+function hasDynamicSegment(path, env) {
+  for (const seg of path) {
+    if (seg.kind === 'Var' && !env.isBound(seg.name)) return true;
+    if (seg.kind !== 'Scalar' && seg.kind !== 'Var') return true;
+  }
+  return false;
+}
+
+function* emitChild(ref, prefix, keyVal, restIdx, e) {
+  const nextRef = { ...ref, path: [...prefix, scalar(keyVal), ...ref.path.slice(restIdx)] };
+  yield* evaluate(nextRef, e);
+}
+
+function* delegateResolved(ref, prefix, restIdx, e) {
+  const nextRef = { ...ref, path: [...prefix, ...ref.path.slice(restIdx)] };
+  delegated.add(nextRef);
+  yield* evaluate(nextRef, e);
+}
+
+function* stepVirtual(ref, idx, node, base, env, prefix, next) {
+  if (node === undefined || node.rules !== null || idx === ref.path.length) {
+    if (idx === 0) yield* next();
+    else yield* delegateResolved(ref, prefix, idx, env);
+    return;
+  }
+  const seg = ref.path[idx];
   if (seg.kind === 'Var' && !env.isBound(seg.name)) {
     const nested = [...node.children.values()].some((c) => c.rules === null && c.children.size > 0);
-    if (base !== undefined || nested) return { idx, node, base, env, prefix };
-    return null;
+    if (base === undefined && !nested) {
+      if (idx === 0) yield* next();
+      else yield* delegateResolved(ref, prefix, idx, env);
+      return;
+    }
+    const seen = new Set();
+    for (const child of node.children.values()) {
+      seen.add(keyOf(child.key));
+      yield* emitChild(ref, prefix, child.key, idx + 1, env.bind(seg.name, child.key));
+    }
+    for (const [bKey] of baseEntries(base)) {
+      if (seen.has(keyOf(bKey))) continue;
+      yield* emitChild(ref, prefix, bKey, idx + 1, env.bind(seg.name, bKey));
+    }
+    return;
   }
   for (const [kVal, e] of evaluate(seg, env)) {
     const child = node.children.get(writtenKey(kVal));
     const nextBase = base !== undefined ? baseStep(base, kVal) : undefined;
-    const hit = yield* findVirtualUnbound(path, idx + 1, child, nextBase, e, [...prefix, scalar(kVal)]);
-    if (hit !== null) return hit;
+    yield* stepVirtual(ref, idx + 1, child, nextBase, e, [...prefix, scalar(kVal)], next);
   }
-  return null;
-}
-
-function* evalResolved(ref, prefix, idx, keyVal, e) {
-  const path = [...prefix, scalar(keyVal), ...ref.path.slice(idx + 1)];
-  yield* evaluate({ ...ref, path }, e);
 }
 
 function evalVirtualRef(ref, env, next) {
+  if (delegated.has(ref)) return next();
   if (ref.head.kind !== 'Var' || ref.head.name !== 'data' || env.isBound('data')) return next();
-  const state = { hit: null };
-  function* probe() {
-    state.hit = yield* findVirtualUnbound(ref.path, 0, env.ctx.program.tree, env.ctx.data, env, []);
-  }
-  const gen = probe();
-  const first = gen.next();
-  if (first.done && state.hit === null) return next();
-  return runVirtual(ref, env, next);
-}
-
-function* runVirtual(ref, env, next) {
-  const hit = yield* findVirtualUnbound(ref.path, 0, env.ctx.program.tree, env.ctx.data, env, []);
-  if (hit === null) {
-    yield* next();
-    return;
-  }
-  const { idx, node, base, env: atEnv, prefix } = hit;
-  const seg = ref.path[idx];
-  const seen = new Set();
-  for (const child of node.children.values()) {
-    seen.add(keyOf(child.key));
-    yield* evalResolved(ref, prefix, idx, child.key, atEnv.bind(seg.name, child.key));
-  }
-  for (const [bKey] of baseEntries(base)) {
-    if (seen.has(keyOf(bKey))) continue;
-    yield* evalResolved(ref, prefix, idx, bKey, atEnv.bind(seg.name, bKey));
-  }
+  if (!hasDynamicSegment(ref.path, env)) return next();
+  return stepVirtual(ref, 0, env.ctx.program.tree, env.ctx.data, env, [], next);
 }
 
 defineHook('extent', extentOf);

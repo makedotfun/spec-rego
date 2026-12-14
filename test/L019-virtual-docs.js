@@ -82,3 +82,49 @@ test('undefined rules are omitted, empty subpackages yield {}, and sibling confl
     ['b', 2],
   ]);
 });
+
+test('handles multi-valued segments, dynamic dispatch, and array base enumeration beside virtual nodes', () => {
+  const multiVal = evalCanonical(
+    ['package test.sub\na := 1', 'package test.sub2\nb := 2'],
+    'data.test[["sub", "sub2", "only_base"][_]][m] = v',
+    JSON.stringify({ test: { sub: { x: 10 }, only_base: { z: 30 } } }),
+  );
+  assert.deepEqual(multiVal.map((r) => [r.bindings.m, r.bindings.v]), [
+    ['a', 1],
+    ['b', 2],
+    ['x', 10],
+    ['z', 30],
+  ]);
+
+  const nonVarUnbound = evalCanonical(
+    ['package test.a\nx := 1', 'package test.b\nx := 2'],
+    'data.test[["a", "b"][i]].x = v',
+  );
+  assert.deepEqual(nonVarUnbound.map((r) => [r.bindings.i, r.bindings.v]), [[0, 1], [1, 2]]);
+
+  const dyn = evalCanonical(
+    ['package x.k1\nrule := "hit"'],
+    'data.x[input.k].rule = out',
+    JSON.stringify({ x: { k2: { rule: 'base' } } }),
+  );
+  assert.deepEqual(dyn, []);
+
+  const dynHit = JSON.parse(rego({
+    modules: ['package x.k1\nrule := "hit"'],
+    data: JSON.stringify({ x: { k2: { rule: 'base' } } }),
+    input: JSON.stringify({ k: 'k1' }),
+    query: 'data.x[input.k].rule = out',
+  }));
+  assert.equal(dynHit[0].bindings.out, 'hit');
+
+  const arrRows = evalCanonical(
+    ['package pkg.sub\na := 1'],
+    'data.pkg[k] = v',
+    JSON.stringify({ pkg: [10, 20] }),
+  );
+  assert.deepEqual(arrRows.map((r) => [r.bindings.k, r.bindings.v]), [
+    ['sub', { a: 1 }],
+    [0, 10],
+    [1, 20],
+  ]);
+});
