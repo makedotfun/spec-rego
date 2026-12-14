@@ -58,13 +58,14 @@ function* stepVirtual(ref, idx, node, base, env, prefix, next) {
       return;
     }
     const seen = new Set();
+    for (const [bKey] of baseEntries(base)) {
+      seen.add(keyOf(bKey));
+      yield* emitChild(ref, prefix, bKey, idx + 1, env.bind(seg.name, bKey));
+    }
     for (const child of node.children.values()) {
+      if (seen.has(keyOf(child.key))) continue;
       seen.add(keyOf(child.key));
       yield* emitChild(ref, prefix, child.key, idx + 1, env.bind(seg.name, child.key));
-    }
-    for (const [bKey] of baseEntries(base)) {
-      if (seen.has(keyOf(bKey))) continue;
-      yield* emitChild(ref, prefix, bKey, idx + 1, env.bind(seg.name, bKey));
     }
     return;
   }

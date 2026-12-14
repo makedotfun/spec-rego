@@ -1,4 +1,4 @@
-// L019-virtual-docs: virtual documents and extent (DESIGN.md "Rules and documents"). Outcomes match OPA v1.23.0.
+// L019-virtual-docs: virtual documents and extent (DESIGN.md "Rules and documents"). Verified against OPA v1.23.0.
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -118,13 +118,41 @@ test('handles multi-valued segments, dynamic dispatch, and array base enumeratio
   assert.equal(dynHit[0].bindings.out, 'hit');
 
   const arrRows = evalCanonical(
-    ['package pkg.sub\na := 1'],
-    'data.pkg[k] = v',
-    JSON.stringify({ pkg: [10, 20] }),
+    ['package a\nx := 1'],
+    'data[pkg][i] = v',
+    JSON.stringify({ arr: [10, 20] }),
   );
-  assert.deepEqual(arrRows.map((r) => [r.bindings.k, r.bindings.v]), [
-    ['sub', { a: 1 }],
-    [0, 10],
-    [1, 20],
+  assert.deepEqual(arrRows.map((r) => [r.bindings.pkg, r.bindings.i, r.bindings.v]), [
+    ['a', 'x', 1],
+    ['arr', 0, 10],
+    ['arr', 1, 20],
   ]);
+
+  const subArrRows = evalCanonical(
+    ['package test.sub\np := 1'],
+    'data.test[k][i] = v',
+    JSON.stringify({ test: { arr: [10, 20] } }),
+  );
+  assert.deepEqual(subArrRows.map((r) => [r.bindings.k, r.bindings.i, r.bindings.v]), [
+    ['sub', 'p', 1],
+    ['arr', 0, 10],
+    ['arr', 1, 20],
+  ]);
+
+  const overlapSub = evalCanonical(
+    ['package test.sub\np := 1'],
+    'data.test[x]',
+    JSON.stringify({ test: { sub: { a: 2 }, other: 3 } }),
+  );
+  assert.deepEqual(overlapSub.map((r) => [r.bindings.x, r.expressions[0].value]), [
+    ['other', 3],
+    ['sub', { a: 2, p: 1 }],
+  ]);
+
+  const compositeUnbound = evalCanonical(
+    ['package test.sub\np := 1'],
+    'data.test[[x, y]]',
+    JSON.stringify({ test: { other: 2 } }),
+  );
+  assert.deepEqual(compositeUnbound, []);
 });
