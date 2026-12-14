@@ -215,7 +215,11 @@ function invokeTermSyntax(p, tok, termFn) {
   try {
     return termFn(p, p.next());
   } catch (err) {
-    if (err?.code !== CODES.notImplemented || (tok.value !== '[' && tok.value !== '{')) throw err;
+    // L036-interpolation: fall back to the core's own collection parse only when the term function itself is
+    // the seed stub (a function named `stub`, as core/landed.js reads them). A notImplemented thrown by a nested
+    // construct — a comprehension inside an array, a template expression part — is that leaf's stub-skip, and the
+    // fallback would mangle it (`|` read as infix-or) into a parse error instead.
+    if (err?.code !== CODES.notImplemented || termFn.name !== 'stub' || (tok.value !== '[' && tok.value !== '{')) throw err;
     p.reset(mark);
     return parseCollection(p, tok);
   }

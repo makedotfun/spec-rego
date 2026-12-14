@@ -11,6 +11,10 @@ export function collectBoundNames(node, out) {
     for (const item of node.items) collectBoundNames(item, out);
   } else if (node.kind === 'ObjectTerm') {
     for (const [, v] of node.entries) collectBoundNames(v, out);
+  } else if (node.kind === 'Template') {
+    // L036-interpolation: a variable inside a template part of a pattern is bound by the match, as any other
+    // pattern variable, so it is collected here and never rewritten to a rule ref below.
+    for (const part of node.parts) if (typeof part !== 'string') collectBoundNames(part, out);
   }
 }
 
@@ -99,6 +103,16 @@ function resolveCompr(node, ctx) {
 
 export function resolveTerm(node, ctx) {
   if (!node) return node;
+  const resolved = resolveTermInner(node, ctx);
+  // L036-interpolation: a template part's `with` modifiers ride on the part term; keep them (resolved) across
+  // resolution, or a bare-variable part rewritten to a package ref would silently drop them.
+  if (node.with !== undefined && node.with.length > 0) {
+    return { ...resolved, with: resolveWith(node.with, ctx) };
+  }
+  return resolved;
+}
+
+function resolveTermInner(node, ctx) {
   switch (node.kind) {
     case 'Scalar':
       return node;
