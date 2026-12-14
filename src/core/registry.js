@@ -53,18 +53,29 @@ export function defineSyntax(table, key, parse) {
 }
 
 /** The parse function under `key` in `table`, or undefined. */
-export const syntaxOf = (table, key) => read(table, key);
+export const syntaxOf = (table, key) => {
+  const fn = read(table, key);
+  const ref = read('rule', 'ref');
+  if (ref !== null && typeof ref === 'object' && typeof ref.wrapSyntax === 'function') {
+    return ref.wrapSyntax(table, key, fn);
+  }
+  return fn;
+};
 
 /** Registers the evaluator of AST nodes of `kind`. */
 export const defineNode = (kind, evaluate) => define('node', kind, evaluate);
 
 /** The evaluator of `kind`, or undefined. */
 export const nodeOf = (kind) => {
-  const fn = read('node', kind);
+  let fn = read('node', kind);
   if (kind === 'Ref' && fn !== undefined) {
     const obj = read('rule', 'object');
     if (obj !== null && typeof obj === 'object' && typeof obj.wrapRef === 'function') {
-      return obj.wrapRef(fn);
+      fn = obj.wrapRef(fn);
+    }
+    const refRule = read('rule', 'ref');
+    if (refRule !== null && typeof refRule === 'object' && typeof refRule.wrapRef === 'function') {
+      fn = refRule.wrapRef(fn);
     }
   }
   return fn;

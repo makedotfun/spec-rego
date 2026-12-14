@@ -37,6 +37,10 @@ export function compileProgram(modules, query) {
   if (complete !== null && typeof complete === 'object' && typeof complete.prepare === 'function') {
     complete.prepare(program);
   }
+  const ref = ruleOf('ref');
+  if (ref !== null && typeof ref === 'object' && typeof ref.prepare === 'function') {
+    ref.prepare(program);
+  }
   for (const name of STAGES) {
     const stage = stageOf(name);
     if (stage === undefined) continue;
