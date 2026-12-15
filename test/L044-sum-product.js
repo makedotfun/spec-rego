@@ -27,7 +27,23 @@ test('sum and product over arrays, sets and empty collections', () => {
 });
 
 test('a wrong collection or element type is the builtin type error', () => {
-  error('x := sum(input.obj)', 'eval_type_error', 'sum: operand 1 must be one of {array, set} but got object');
+  error('x := sum(input.obj)', 'eval_type_error', 'sum: operand 1 must be one of {set, array} but got object');
   error('x := product([1, input.s])', 'eval_type_error',
     'product: operand 1 must be array of numbers but got array containing string');
+});
+
+test('one non-integer sends the whole collection through float accumulation', () => {
+  assert.equal(run('x := sum([18446744073709551617, -18446744073709551616, 0.5])'),
+    '[{"bindings":{"x":0.5},"expressions":[{"text":"x := sum([18446744073709551617, -18446744073709551616, 0.5])","value":true}]}]');
+  assert.equal(run('x := sum({1e30, -1e30, 0.5})'),
+    '[{"bindings":{"x":0},"expressions":[{"text":"x := sum({1e30, -1e30, 0.5})","value":true}]}]');
+  assert.equal(run('x := product([-1, 0, 0.5])'),
+    '[{"bindings":{"x":-0},"expressions":[{"text":"x := product([-1, 0, 0.5])","value":true}]}]');
+});
+
+test('product accumulates at 53 bits', () => {
+  assert.equal(run('x := product([0.1, 0.2])'),
+    '[{"bindings":{"x":0.02},"expressions":[{"text":"x := product([0.1, 0.2])","value":true}]}]');
+  assert.equal(run('x := product([0.1, 0.2, 0.3, 0.4])'),
+    '[{"bindings":{"x":0.0024000000000000002},"expressions":[{"text":"x := product([0.1, 0.2, 0.3, 0.4])","value":true}]}]');
 });
