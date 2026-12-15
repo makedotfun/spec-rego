@@ -64,8 +64,9 @@ const COLLECTIONS = new Set(['ArrayTerm', 'ObjectTerm', 'SetTerm']);
 // Interception. A leaf that lands over this core takes the evaluation of a node kind over without touching the
 // files that hold it: intercept(table, kind, run) puts `run` in front of what evaluate ('node'), match ('match') or
 // evalLiteral ('literal': a literal's kind, 'With' for one with modifiers, 'Not' for a negated one) does for nodes
-// of `kind`. `run` gets the same arguments and, last, `next`: a function of no argument that gives what the
-// evaluation before it gives. Several registrations of one kind chain, the latest asked first.
+// of `kind`. `run` gets the same arguments and, last, `next`: called with no argument it gives what the
+// evaluation before it gives, and called with arguments it gives that evaluation under them instead (an
+// environment an iterating ref bound, say). Several registrations of one kind chain, the latest asked first.
 const intercepts = new Map();
 
 /** Registers `run(node, env, next)` (`run(term, value, env, next)` for 'match') in front of the evaluation of `kind`. */
@@ -77,8 +78,9 @@ export function intercept(table, kind, run) {
 function intercepted(table, kind, base, args) {
   const chain = intercepts.get(`${table}:${kind}`);
   if (chain === undefined) return base(...args);
-  const from = (i) => (i < 0 ? base(...args) : chain[i](...args, () => from(i - 1)));
-  return from(chain.length - 1);
+  const from = (i, given) => (i < 0 ? base(...given)
+    : chain[i](...given, (...next) => from(i - 1, next.length === 0 ? given : next)));
+  return from(chain.length - 1, args);
 }
 
 function evaluateNode(term, env) {
