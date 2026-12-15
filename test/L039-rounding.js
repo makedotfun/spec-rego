@@ -36,3 +36,16 @@ test('a wrong operand type is the builtin type error', () => {
   error('x := ceil(input.s)', 'eval_type_error', 'ceil: operand 1 must be number but got string');
   error('x := abs(input.arr)', 'eval_type_error', 'abs: operand 1 must be number but got array');
 });
+
+test('round adds a half in float arithmetic before truncating', () => {
+  assert.equal(run('x := round(0.49999999999999999997)'),
+    '[{"bindings":{"x":1},"expressions":[{"text":"x := round(0.49999999999999999997)","value":true}]}]');
+  assert.equal(run('x := round(-0.49999999999999999997)'),
+    '[{"bindings":{"x":-1},"expressions":[{"text":"x := round(-0.49999999999999999997)","value":true}]}]');
+  assert.equal(run('x := round(9223372036854775809)'),
+    '[{"bindings":{"x":9223372036854775810},"expressions":[{"text":"x := round(9223372036854775809)","value":true}]}]');
+  assert.equal(run('x := ceil(1e30)'),
+    '[{"bindings":{"x":1000000000000000000024696061952},"expressions":[{"text":"x := ceil(1e30)","value":true}]}]');
+  assert.equal(run('x := abs(1e30)'),
+    '[{"bindings":{"x":1000000000000000000000000000000},"expressions":[{"text":"x := abs(1e30)","value":true}]}]');
+});
