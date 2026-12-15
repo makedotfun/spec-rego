@@ -35,6 +35,16 @@ test('an array key is a path through objects and arrays', () => {
   assert.deepEqual(bound('x := object.get({"a": 1}, ["a", "b"], 9)'), [9]);
 });
 
+test('a path steps into a set by membership, answering the step itself', () => {
+  assert.deepEqual(bound('x := object.get({"s": {1, 2}}, ["s", 1], 9)'), [1]);
+  assert.deepEqual(bound('x := object.get({"s": {1, 2}}, ["s", 3], 9)'), [9]);
+  assert.equal(run('x := object.get({"s": {1, 2}}, ["s", 1.0], 9)'),
+    '[{"bindings":{"x":1.0},"expressions":[{"text":"x := object.get({\\"s\\": {1, 2}}, [\\"s\\", 1.0], 9)","value":true}]}]');
+  assert.deepEqual(bound('x := object.get({"s": {{"a": 3}}}, ["s", {"a": 3}, "a"], 9)'), [3]);
+  assert.deepEqual(bound('x := object.get({"a": [10, 20]}, ["a", 1.00000000000000000000], 9)'), [9]);
+  assert.deepEqual(bound('x := object.get({"a": [10, 20]}, ["a", 1e0], 9)'), [9]);
+});
+
 test('object.keys answers the set of keys', () => {
   assert.deepEqual(bound('x := object.keys({"b": 2, "a": 1})'), [['a', 'b']]);
   assert.deepEqual(bound('x := object.keys({2: 2, 1: 1, "a": 3, null: 4, true: 5})'),
