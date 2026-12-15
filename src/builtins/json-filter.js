@@ -1,10 +1,8 @@
-// L062-json-filter: json.filter. Its row is in DESIGN.md "Leaves". The seed's stub: everything it registers throws
-// this leaf's not-implemented RegoError; the leaf's pull request replaces it whole.
+// L062-json-filter: `json.filter(object, paths)` (part of claim group G03-json-paths).
 
-import { notImplemented } from '../core/errors.js';
 import { defineBuiltin } from '../core/registry.js';
+import { applyTrie, buildPathTrie } from './json-filter/paths.js';
 
-const LEAF = 'L062-json-filter';
-const stub = () => notImplemented(LEAF);
-
-defineBuiltin('json.filter', { fn: stub });
+defineBuiltin('json.filter', {
+  fn: ([obj, paths]) => applyTrie(obj, buildPathTrie('json.filter', obj, paths), true),
+});
