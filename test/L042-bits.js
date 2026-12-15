@@ -36,5 +36,14 @@ test('floating-point and negative shift operands are type errors', () => {
     'bits.negate: operand 1 must be integer number but got floating-point number');
   error('x := bits.lsh(7, input.neg)', 'eval_type_error',
     'bits.lsh: operand 2 must be an unsigned integer number but got a negative integer');
-  error('x := bits.and(input.s, 3)', 'eval_type_error', 'bits.and: operand 1 must be number but got string');
+  error('x := bits.and(input.s, 3)', 'eval_type_error', 'bits.and: operand 1 must be integer but got string');
+});
+
+test('a shift count keeps only its low 64 bits', () => {
+  assert.equal(run('x := bits.lsh(7, 18446744073709551616)'),
+    '[{"bindings":{"x":7},"expressions":[{"text":"x := bits.lsh(7, 18446744073709551616)","value":true}]}]');
+  assert.equal(run('x := bits.rsh(8, 18446744073709551617)'),
+    '[{"bindings":{"x":4},"expressions":[{"text":"x := bits.rsh(8, 18446744073709551617)","value":true}]}]');
+  assert.equal(run('x := bits.rsh(-8, 18446744073709551617)'),
+    '[{"bindings":{"x":-4},"expressions":[{"text":"x := bits.rsh(-8, 18446744073709551617)","value":true}]}]');
 });

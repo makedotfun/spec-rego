@@ -13,17 +13,17 @@ import { isNumber } from '../core/value.js';
 
 // The bigint of operand `pos` of `name`, or OPA's type error for it.
 function integer(name, pos, value) {
-  if (!isNumber(value)) throw operandTypeError(name, pos, value, 'number');
+  if (!isNumber(value)) throw operandTypeError(name, pos, value, 'integer');
   const n = toBigInt(value);
   if (n === null) throw operandError(name, pos, 'must be integer number but got floating-point number');
   return n;
 }
 
-// The shift count: an integer that is not negative.
+// The shift count: an integer that is not negative, kept to its low 64 bits as OPA's uint(b.Uint64()) does.
 function shift(name, value) {
   const n = integer(name, 2, value);
   if (n < 0n) throw operandError(name, 2, 'must be an unsigned integer number but got a negative integer');
-  return n;
+  return BigInt.asUintN(64, n);
 }
 
 const OPS = {
