@@ -1,11 +1,22 @@
-// L048-array-reverse-flatten: array.reverse, array.flatten. Its row is in DESIGN.md "Leaves". The seed's stub:
-// everything it registers throws this leaf's not-implemented RegoError; the leaf's pull request replaces it whole.
-
-import { notImplemented } from '../core/errors.js';
+// L048: reverse array order or remove exactly one level of array nesting.
+import { operandTypeError } from '../core/operands.js';
 import { defineBuiltin } from '../core/registry.js';
+import { arrayOf, isArray } from '../core/value.js';
 
-const LEAF = 'L048-array-reverse-flatten';
-const stub = () => notImplemented(LEAF);
+function expectArray(name, value) {
+  if (!isArray(value)) throw operandTypeError(name, 1, value, 'array');
+  return value;
+}
 
-defineBuiltin('array.reverse', { fn: stub });
-defineBuiltin('array.flatten', { fn: stub });
+function reverse([value]) {
+  const input = expectArray('array.reverse', value);
+  return arrayOf(input.toReversed());
+}
+
+function flatten([value]) {
+  const input = expectArray('array.flatten', value);
+  return arrayOf(input.flat(1));
+}
+
+defineBuiltin('array.reverse', { fn: reverse });
+defineBuiltin('array.flatten', { fn: flatten });
