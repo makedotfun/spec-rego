@@ -15,10 +15,12 @@ const reviews = [];
  * Registers `review(name, error, program)`, asked when the stage `name` fails with `error`, before the error leaves
  * the compiler. A leaf whose checks OPA runs in an earlier stage than the one that failed throws its own error
  * there; a leaf that knows the refusal to be none of OPA's (the stage's check does not know a construct the leaf
- * brings) answers true, and the compiler goes on with the next stage. Otherwise the error stands.
+ * brings) answers true, and the compiler goes on with the next stage. Otherwise the error stands. Reviews are
+ * asked in registration order, save a `priority` above the rest for a leaf whose checks OPA runs before the
+ * other reviews' (a `some` declaration's errors are the locals stage's, before an unused variable's).
  */
-export function onStageError(review) {
-  reviews.push(review);
+export function onStageError(review, priority = 0) {
+  reviews.push({ review, priority });
 }
 
 const finishers = [];
@@ -43,7 +45,7 @@ export function compileProgram(modules, query) {
     try {
       stage(program);
     } catch (error) {
-      if (!reviews.some((review) => review(name, error, program) === true)) throw error;
+      if (![...reviews].sort((a, b) => b.priority - a.priority).some(({ review }) => review(name, error, program) === true)) throw error;
     }
   }
   for (const finish of finishers) finish(program);
