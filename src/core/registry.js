@@ -68,11 +68,15 @@ export const defineNode = (kind, evaluate) => define('node', kind, evaluate);
 
 /** The evaluator of `kind`, or undefined. */
 export const nodeOf = (kind) => {
-  const fn = read('node', kind);
+  let fn = read('node', kind);
   if (kind === 'Ref' && fn !== undefined) {
     const obj = read('rule', 'object');
     if (obj !== null && typeof obj === 'object' && typeof obj.wrapRef === 'function') {
-      return obj.wrapRef(fn);
+      fn = obj.wrapRef(fn);
+    }
+    const ext = read('hook', 'extent');
+    if (ext !== null && typeof ext === 'function' && typeof ext.wrapRef === 'function') {
+      fn = ext.wrapRef(fn);
     }
   }
   return fn;
