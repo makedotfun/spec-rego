@@ -65,7 +65,7 @@ function withOutside(env, outside) {
  * expression under which the rest has no solution, with what that bound; where the module imports the keyword,
  * `env` once when no evaluation of it all has a solution.
  */
-function* evalNot(literal, env) {
+export function* evalNot(literal, env) {
   const { term, lifts } = liftedOf(literal);
   const positive = { ...literal, term, negated: false };
   if (literal.liftedInside === true) {
