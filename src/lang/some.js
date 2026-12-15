@@ -1,9 +1,10 @@
 // L022-some: `some x, y`: declared locals and their scope (DESIGN.md "Leaves").
 //
-// The parse function reads the declared variables. When `in` follows them it is not this leaf's literal at all:
-// the variables are handed to the `some in` entry (L024-some-in) with the `in` still unread, as DESIGN.md
-// "The parser" describes. Until that leaf lands its stub throws, and the parser core's fallback reads the
-// `some … in` literal whole, so iteration keeps working on the core's evaluator.
+// The parse function reads one term, and a second after a comma, tighter than `in` itself. When `in` follows
+// it is not this leaf's literal at all: the terms (patterns, not only variables: `some {"a": x} in xs`,
+// `some "a", x in obj`) are handed to the `some in` entry (L024-some-in) with the `in` still unread, as
+// DESIGN.md "The parser" describes. Otherwise every term read must be a variable, and further declared
+// variables may follow after commas.
 //
 // A declaration itself binds nothing: the literal holds exactly once. What it does is scope. From the
 // declaration on, each name is a fresh local of the enclosing body, apart from any outer variable of the same
@@ -18,22 +19,17 @@ import { Env } from '../core/env.js';
 import { intercept } from '../core/eval.js';
 import { defineNode, defineSyntax, syntaxOf } from '../core/registry.js';
 
-// One declared variable: an identifier, `_` given a name of its own as every wildcard is.
-function parseVar(p) {
-  const tok = p.peek();
-  if (tok.type !== 'ident') p.fail('expected variable');
-  p.next();
-  return { kind: 'Var', name: tok.value === '_' ? p.freshWildcard() : tok.value, text: tok.text };
-}
-
 function parseSome(p, token) {
-  const vars = [parseVar(p)];
-  while (p.accept(',')) vars.push(parseVar(p));
+  const terms = [p.parseTerm(11)];
+  if (p.accept(',')) terms.push(p.parseTerm(11));
   if (p.at('in')) {
     const someIn = syntaxOf('literal', 'some in');
     if (someIn === undefined) p.fail('unexpected "in" after "some" variables');
-    return someIn(p, token, vars);
+    return someIn(p, token, terms);
   }
+  const vars = [...terms];
+  while (p.accept(',')) vars.push(p.parseTerm(11));
+  for (const v of vars) if (v.kind !== 'Var') p.fail('expected variable');
   return { kind: 'Some', text: p.text(token), vars, negated: false, with: [] };
 }
 

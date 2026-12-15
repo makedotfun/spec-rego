@@ -43,15 +43,17 @@ test('in a rule body: the head sees the local, and a rule name is shadowed', () 
   assert.deepEqual(bindings('data.t.q = x', { modules }), [{ x: 7 }]);
 });
 
-test('a wildcard declaration is its own variable, and needs no use', () => {
-  assert.deepEqual(bindings('some _; true'), [{}]);
-  assert.deepEqual(bindings('some _, _; true'), [{}]);
-  assert.deepEqual(bindings('some _; some _; true'), [{}]);
+test('a wildcard declaration is its own variable, and unused is an error', () => {
+  error('some _; true', 'rego_compile_error', 'declared var _ unused');
 });
 
 test('`some … in` is still the iteration literal, not a declaration', () => {
   assert.deepEqual(bindings('some x in input.a'), [{ x: 1 }, { x: 2 }]);
   assert.deepEqual(bindings('some k, v in input.a'), [{ k: 0, v: 1 }, { k: 1, v: 2 }]);
+  // Patterns, not only variables, are handed to the some-in entry.
+  assert.deepEqual(bindings('some {"p": x} in [input.o]; x == 1'), [{ x: 1 }]);
+  assert.deepEqual(bindings('some "p", x in input.o'), [{ x: 1 }]);
+  assert.deepEqual(bindings('some [a, b] in [[1, 2]]; a + b == 3'), [{ a: 1, b: 2 }]);
 });
 
 test('declaration errors', () => {
@@ -61,7 +63,7 @@ test('declaration errors', () => {
   error('some x, x; x = 1', 'rego_compile_error', 'var x declared above');
   error('some x', 'rego_compile_error', 'declared var x unused');
   error('some x; y := 1', 'rego_compile_error', 'declared var x unused');
-  error('x = 1; some x', 'rego_compile_error', 'declared var x unused');
+  error('x = 1; some x', 'rego_compile_error', 'var x referenced above');
   error('data.t.f(1) = x', 'rego_compile_error', 'arg x redeclared', {
     modules: ['package t\nf(x) := y if { some x; y := x }'],
   });
