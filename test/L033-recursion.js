@@ -90,20 +90,19 @@ test('a dynamic segment makes it may-be, and the error names what would close th
     'rule data.test.p may be recursive: data.test.p -> data.test.p'
       + ' (data[input.k] refers to data.test.p if input.k is "test")',
   );
+  // An unbound variable enumerates every child, so the cycle is certain, not may-be.
   recursive(
     ['package test\np := data[x].p'],
-    'rule data.test.p may be recursive: data.test.p -> data.test.p'
-      + ' (data[x].p refers to data.test.p if x is "test")',
+    'rule data.test.p is recursive: data.test.p -> data.test.p',
   );
   recursive(
     ['package test\np := data[x][y].p'],
-    'rule data.test.p may be recursive: data.test.p -> data.test.p'
-      + ' (data[x][y].p refers to data.test.p if x is "test" and y is "p")',
+    'rule data.test.p is recursive: data.test.p -> data.test.p',
   );
   recursive(
     ['package test\np := 1 if { x := input.k; data[x].p == 1 }'],
     'rule data.test.p may be recursive: data.test.p -> data.test.p'
-      + ' (data[x].p refers to data.test.p if x is "test" (x is input.k))',
+      + ' (data[x].p refers to data.test.p if x is "test" (x comes from input.k))',
   );
   recursive(
     ['package test\np contains m if { some name in ["test", "other"]; some m in data[name].p }'],
@@ -112,9 +111,9 @@ test('a dynamic segment makes it may-be, and the error names what would close th
   );
   // A may-be edge in a longer cycle: the whole cycle is may-be.
   recursive(
-    ['package test\na := data[x].b\nb := c\nc := a'],
+    ['package test\na := x if { x := input.k; data[x].b }\nb := c\nc := a'],
     'rule data.test.a may be recursive: data.test.a -> data.test.b -> data.test.c -> data.test.a'
-      + ' (data[x].b refers to data.test.b if x is "test")',
+      + ' (data[x].b refers to data.test.b if x is "test" (x comes from input.k))',
   );
 });
 
@@ -139,5 +138,39 @@ test('acyclic dependencies are left alone', () => {
   assert.equal(
     run(['package test\np := 1 if { true with data.test.p as 2 }'], 'x := data.test.p'),
     '[{"bindings":{"x":1},"expressions":[{"text":"x := data.test.p","value":true}]}]',
+  );
+});
+
+test('a variable narrowed away from the rule is not recursion', () => {
+  const ok = (modules, query, expected) => assert.equal(run(modules, query), expected);
+  ok(
+    ['package p\nr if { some root in ["foo", "bar"]; data[root].r }\nfoo := {"r": 1}'],
+    'x := data.p.r',
+    '[]',
+  );
+  ok(
+    ['package p\nr if { root := "foo"; data[root].r }'],
+    'x := 1',
+    '[{"bindings":{"x":1},"expressions":[{"text":"x := 1","value":true}]}]',
+  );
+  ok(
+    ['package p\nr if { roots := ["foo", "bar"]; some root in roots; data[root].r }'],
+    'x := 1',
+    '[{"bindings":{"x":1},"expressions":[{"text":"x := 1","value":true}]}]',
+  );
+  // Narrowed to the rule itself: certain, not may-be.
+  recursive(
+    ['package p\nr if { root := "p"; data[root].r }'],
+    'rule data.p.r is recursive: data.p.r -> data.p.r',
+  );
+  // A builtin whose result type rules the value out: only "could refer to".
+  recursive(
+    ['package p\nr if { x := count([1]); data[x].r }'],
+    'rule data.p.r may be recursive: data.p.r -> data.p.r (data[x].r could refer to data.p.r)',
+  );
+  // The same variable needing two values cannot be spelled out either.
+  recursive(
+    ['package p\nr if { x := input.a; data[x][x] }'],
+    'rule data.p.r may be recursive: data.p.r -> data.p.r (data[x][x] could refer to data.p.r)',
   );
 });
