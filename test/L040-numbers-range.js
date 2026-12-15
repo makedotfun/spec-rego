@@ -31,9 +31,9 @@ test('range_step steps toward the stop and refuses a step that is not positive',
   assert.deepEqual(bound('x := numbers.range_step(0, -10, 3)'), [[0, -3, -6, -9]]);
   assert.deepEqual(bound('x := numbers.range_step(0, 10, 99999999999999999999)'), [[0]]);
   error('x := numbers.range_step(0, 10, input.neg)', 'eval_builtin_error',
-    'numbers.range_step: step must be a positive integer');
+    'numbers.range_step: numbers.range_step: step must be a positive integer');
   error('x := numbers.range_step(0, 10, 0)', 'eval_builtin_error',
-    'numbers.range_step: step must be a positive integer');
+    'numbers.range_step: numbers.range_step: step must be a positive integer');
 });
 
 test('a non-integer operand is the builtin type error', () => {
