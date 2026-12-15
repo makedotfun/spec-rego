@@ -28,6 +28,13 @@ export function afterStages(finish) {
   finishers.push(finish);
 }
 
+const starters = [];
+
+/** Registers `start(program)`, run before every stage: a first rewrite of the parsed program. */
+export function beforeStages(start) {
+  starters.push(start);
+}
+
 /** The program of the parsed `modules` (Module nodes, in the order given) and `query` (a body), compiled. */
 export function compileProgram(modules, query) {
   const program = { modules, query, tree: null };
@@ -37,13 +44,25 @@ export function compileProgram(modules, query) {
   if (complete !== null && typeof complete === 'object' && typeof complete.prepare === 'function') {
     complete.prepare(program);
   }
+  for (const start of starters) start(program);
   for (const name of STAGES) {
     const stage = stageOf(name);
     if (stage === undefined) continue;
     try {
       stage(program);
     } catch (error) {
-      if (!reviews.some((review) => review(name, error, program) === true)) throw error;
+      // A review may refuse with an error of its own; the reviews after it are asked
+      // about that error in turn, as they are about the stage's.
+      let refused = error;
+      let answered = false;
+      for (const review of reviews) {
+        try {
+          if (review(name, refused, program) === true) { answered = true; break; }
+        } catch (next) {
+          refused = next;
+        }
+      }
+      if (!answered) throw refused;
     }
   }
   for (const finish of finishers) finish(program);
