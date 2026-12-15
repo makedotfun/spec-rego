@@ -36,3 +36,17 @@ test('wrong operand types are the builtin type errors', () => {
   error('x := array.slice(input.arr, input.n, 2)', 'eval_type_error',
     'array.slice: operand 2 must be integer number but got floating-point number');
 });
+
+test('a start past the end answers empty before the stop is read', () => {
+  assert.equal(run('x := array.slice([1,2,3], 3, input.n)'),
+    '[{"bindings":{"x":[]},"expressions":[{"text":"x := array.slice([1,2,3], 3, input.n)","value":true}]}]');
+  assert.equal(run('x := array.slice([], 0, input.obj)'),
+    '[{"bindings":{"x":[]},"expressions":[{"text":"x := array.slice([], 0, input.obj)","value":true}]}]');
+});
+
+test('an index past int64 or in exponent form is the floating-point error', () => {
+  error('x := array.slice([1,2,3], 0, 9223372036854775808)', 'eval_type_error',
+    'array.slice: operand 3 must be integer number but got floating-point number');
+  error('x := array.slice([1,2,3], -9223372036854775809, 2)', 'eval_type_error',
+    'array.slice: operand 2 must be integer number but got floating-point number');
+});
