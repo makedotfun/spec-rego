@@ -131,28 +131,47 @@ spelling((program) => reorderAll([program.modules, program.query]));
 // A name a negation mentions and a later `:=`/`some` declares is a different local
 // inside the negation, so OPA calls it unsafe; the landed declarations stage, which
 // runs before safety, reports the later declaration as `referenced above` instead.
-// That refusal is safety's to name when the reference it complains of is the negation's.
-function negatedBeforeDeclaration(body, name) {
+// That refusal is safety's to name only when every reference before a declaration
+// of the name, in any body of the program, is a negation's: a plain reference
+// before its declaration (`x == 1; not x == 2; x := 3`, or the same in another
+// rule) is the declarations stage's own error, and renaming it would misname it.
+function bodiesOf(value, out = [], seen = new Set()) {
+  if (value === null || typeof value !== 'object' || isNumber(value) || isObject(value) || isSet(value)) return out;
+  if (seen.has(value)) return out;
+  seen.add(value);
+  if (isBody(value)) out.push(value);
+  const children = Array.isArray(value) ? value : Object.values(value);
+  children.forEach((child) => bodiesOf(child, out, seen));
+  return out;
+}
+
+function referenceKinds(program, name) {
   let negated = false;
-  for (const literal of body) {
-    if (literal.negated && literalRequired(literal).has(name)) negated = true;
-    const declared = new Set();
-    declaredBy(literal, declared);
-    if (negated && declared.has(name)) return true;
+  let plain = false;
+  for (const body of bodiesOf([program.modules, program.query])) {
+    let negatedHere = false;
+    let plainHere = false;
+    for (const literal of body) {
+      if (literalRequired(literal).has(name)) {
+        if (literal.negated) negatedHere = true;
+        else plainHere = true;
+      }
+      const declared = new Set();
+      declaredBy(literal, declared);
+      if (declared.has(name)) {
+        if (negatedHere) negated = true;
+        if (plainHere) plain = true;
+      }
+    }
   }
-  return false;
+  return { negated, plain };
 }
 
 onStageError((stage, error, program) => {
   const name = /^var (.+) referenced above$/.exec(error?.errors?.[0]?.message ?? '')?.[1];
   if (name === undefined || !['locals', 'declarations', 'modules'].includes(stage)) return false;
-  const bodies = [program.query];
-  for (const module of program.modules) {
-    for (const rule of module.rules) {
-      for (let link = rule; link !== null && link !== undefined; link = link.else) bodies.push(link.body);
-    }
-  }
-  if (!bodies.some((body) => negatedBeforeDeclaration(body, name))) return false;
+  const kinds = referenceKinds(program, name);
+  if (!kinds.negated || kinds.plain) return false;
   throw regoError(CODES.unsafeVar, `var ${name} is unsafe`);
 });
 

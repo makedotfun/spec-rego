@@ -86,6 +86,11 @@ test('a variable nothing outside binds is unsafe', () => {
   errorOf({ query: 'not count(input.xs, n)' }, 'rego_unsafe_var_error', 'var n is unsafe');
   errorOf({ modules: rule('not { x == 1 }'), query: 'data.t.p' }, 'rego_unsafe_var_error', 'var x is unsafe');
   errorOf({ modules: rule('not { x = 1 or x == 2 }'), query: 'data.t.p' }, 'rego_unsafe_var_error', 'var x is unsafe');
+  // A plain reference before the declaration is the declarations error, not
+  // safety's, even beside a negated reference to the same name.
+  errorOf({ query: 'x == 1; not x == 2; x := 3' }, 'rego_compile_error', 'var x referenced above');
+  const twoRules = ['package t\np if { x == 1; x := 2 }\nq if { not x == 1; x := 2 }'];
+  errorOf({ modules: twoRules, query: 'data.t.p' }, 'rego_compile_error', 'var x referenced above');
 });
 
 test('an assignment inside a negation cannot be compiled', () => {
