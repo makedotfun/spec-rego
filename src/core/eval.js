@@ -77,8 +77,10 @@ export function intercept(table, kind, run) {
 function intercepted(table, kind, base, args) {
   const chain = intercepts.get(`${table}:${kind}`);
   if (chain === undefined) return base(...args);
-  const from = (i) => (i < 0 ? base(...args) : chain[i](...args, () => from(i - 1)));
-  return from(chain.length - 1);
+  const from = (i, given) => (i < 0
+    ? base(...given)
+    : chain[i](...given, (env) => from(i - 1, env === undefined ? given : [...given.slice(0, -1), env])));
+  return from(chain.length - 1, args);
 }
 
 function evaluateNode(term, env) {

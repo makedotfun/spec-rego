@@ -28,6 +28,17 @@ export function afterStages(finish) {
   finishers.push(finish);
 }
 
+const preparers = [];
+
+/**
+ * Registers `prepare(name, program)`, run before each stage `name` that runs: a leaf whose
+ * construct a stage must already see rewritten (a declared local read as one) prepares it
+ * there, in place, however many stages follow.
+ */
+export function beforeStage(prepare) {
+  preparers.push(prepare);
+}
+
 /** The program of the parsed `modules` (Module nodes, in the order given) and `query` (a body), compiled. */
 export function compileProgram(modules, query) {
   const program = { modules, query, tree: null };
@@ -40,6 +51,7 @@ export function compileProgram(modules, query) {
   for (const name of STAGES) {
     const stage = stageOf(name);
     if (stage === undefined) continue;
+    for (const prepare of preparers) prepare(name, program);
     try {
       stage(program);
     } catch (error) {
