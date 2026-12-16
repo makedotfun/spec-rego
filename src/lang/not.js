@@ -9,21 +9,30 @@
 // `not { … }` and `not (…)` are L037-logic-ops' explicit bodies and groups, handed over where the module
 // enables them; a plain `not` reads one expression literal, as the parser core does.
 //
-// A variable bound only inside a negation — by a ref's iteration, a call's output — is existential there:
-// `not q[x]` holds exactly when `q` has no member. The safety stage reads a negated expression's variables
-// as owed by the body around it and refuses such a variable; the refusal is none of OPA's, whose safety
-// binds the variable inside the negation. The review below answers that refusal by reading the negation as
-// the explicit body it is — `not { q[x] }`, a scope of its own — and letting safety judge it again. A
-// variable no reading binds still fails, with the original error.
+// A variable bound only inside a negation by a virtual ref — a ref into a document rules generate —
+// is existential there: `not q[x]` holds exactly when `q` has no member, and `not data.test.r[x] + 1
+// == 2` when no `x` makes the sum 2. A variable bound only inside a negation any other way — by a
+// base ref's iteration, a call's output, a unification — is unsafe there, as OPA's safety judges it.
+// What the compiler lifted out but reads an existential variable is therefore evaluated inside the
+// negation again (splitLifts below), as OPA's capture of the variable in the negation's scope does;
+// and where safety scheduled the negation's calls as body literals of their own, binding the
+// variable in the body around it, the split is read back as the explicit body it is
+// (not/capture.js). The safety stage also reads a negated expression's variables as owed by the body
+// around it and refuses an existential one; the refusal is none of OPA's, whose safety binds the
+// variable inside the negation. The review below answers that refusal by reading the negation as
+// the explicit body it is — `not { q[x] }`, a scope of its own — and letting safety judge it again.
+// A variable no reading binds still fails, with the original error.
 
 import { walk } from '../core/ast-walk.js';
-import { onStageError } from '../core/compile.js';
+import { afterStages, onStageError } from '../core/compile.js';
 import { CODES, RegoError } from '../core/errors.js';
 import { evalLiteral, evaluate, intercept } from '../core/eval.js';
 import { lifted } from '../core/negation-lift.js';
 import { defineNode, defineSyntax, stageOf, syntaxOf } from '../core/registry.js';
 import '../core/negation.js';
 import { notBodyEnabled, parsePlainLiteral } from './logic-ops/parse.js';
+import { restoreInside, splitLifts, virtualBoundVars, wrapExplicitBody } from './not/capture.js';
+import { repairSplitNegations } from './not/repair.js';
 
 // The `not` literal: an explicit body or group handed to L037 where the module enables one, else one
 // plain expression literal negated.
@@ -98,13 +107,15 @@ function withOutside(env, outside) {
 /** The envs under which the negated expression literal `literal` holds. */
 function* evalNotExpr(literal, env) {
   const { term, lifts } = liftedOf(literal);
-  const positive = { ...literal, term, negated: false };
   if (literal.liftedInside === true) {
-    for (const e of liftedEnvs(lifts, env)) if (hasSolution(positive, e)) return;
-    yield env;
+    const all = new Map(lifts.map((lift) => [lift.name, lift.term]));
+    const positive = { ...literal, term: restoreInside(term, all), negated: false };
+    if (!hasSolution(positive, env)) yield env;
     return;
   }
-  for (const e of liftedEnvs(lifts, env)) if (!hasSolution(positive, e)) yield withOutside(env, e);
+  const { outside, inside } = splitLifts(lifts, env);
+  const positive = { ...literal, term: restoreInside(term, inside), negated: false };
+  for (const e of liftedEnvs(outside, env)) if (!hasSolution(positive, e)) yield withOutside(env, e);
 }
 
 defineNode('Not', evalNotExpr);
@@ -152,68 +163,63 @@ function mentions(term, vars) {
   return found;
 }
 
-const trueLiteral = (text) => ({
-  kind: 'Expr',
-  text,
-  term: { kind: 'Scalar', value: true, text: 'true' },
-  negated: false,
-  with: [],
-});
-
 // The negated expression literal `lit` read as the explicit body `not { … }` it is.
-const wrapNegation = (lit) => ({
-  kind: 'And',
-  text: lit.text,
-  left: [{ ...lit, negated: false, with: [] }],
-  right: [trueLiteral(lit.text)],
-  explicitLeft: true,
-  explicitRight: false,
-  explicitBody: true,
-  negated: true,
-  with: lit.with,
-});
+const wrapNegation = (lit) => wrapExplicitBody([{ ...lit, negated: false, with: [] }], lit.text, lit.with);
 
 // The comprehension bodies standing in `term`, each read for a negation to rewrite.
-function rewriteTerm(term, vars) {
+function rewriteTerm(term, vars, tree) {
   if (term === null || typeof term !== 'object') return false;
   let changed = false;
   walk([term], (node) => {
     if (node.kind === 'ArrayCompr' || node.kind === 'SetCompr' || node.kind === 'ObjectCompr') {
-      changed = rewriteBody(node.body, vars) || changed;
+      changed = rewriteBody(node.body, vars, tree) || changed;
     }
   });
   return changed;
 }
 
-function rewriteLiteral(lit, vars) {
+function rewriteLiteral(lit, vars, tree) {
   let changed = false;
   if (lit.kind === 'Expr') {
-    changed = rewriteTerm(lit.term, vars) || changed;
+    changed = rewriteTerm(lit.term, vars, tree) || changed;
   } else if (lit.kind === 'SomeIn') {
-    if (lit.key) changed = rewriteTerm(lit.key, vars) || changed;
-    changed = rewriteTerm(lit.value, vars) || changed;
-    changed = rewriteTerm(lit.domain, vars) || changed;
+    if (lit.key) changed = rewriteTerm(lit.key, vars, tree) || changed;
+    changed = rewriteTerm(lit.value, vars, tree) || changed;
+    changed = rewriteTerm(lit.domain, vars, tree) || changed;
   } else if (lit.kind === 'Every') {
-    changed = rewriteTerm(lit.domain, vars) || changed;
-    changed = rewriteBody(lit.body, vars) || changed;
+    changed = rewriteTerm(lit.domain, vars, tree) || changed;
+    changed = rewriteBody(lit.body, vars, tree) || changed;
   } else if (lit.kind === 'And' || lit.kind === 'Or') {
-    changed = rewriteBody(lit.left, vars) || changed;
-    changed = rewriteBody(lit.right, vars) || changed;
+    changed = rewriteBody(lit.left, vars, tree) || changed;
+    changed = rewriteBody(lit.right, vars, tree) || changed;
   }
-  for (const mod of lit.with ?? []) changed = rewriteTerm(mod.value, vars) || changed;
+  for (const mod of lit.with ?? []) changed = rewriteTerm(mod.value, vars, tree) || changed;
   return changed;
 }
 
-function rewriteBody(body, vars) {
+// Whether every refused variable `lit` mentions is one its virtual refs bind: only those a
+// negation captures. A refused variable bound any other way keeps safety's refusal.
+function capturesRefused(lit, vars, tree) {
+  const captured = virtualBoundVars(lit.term, tree);
+  let hit = false;
+  for (const name of vars) {
+    if (!mentions(lit.term, new Set([name]))) continue;
+    hit = true;
+    if (!captured.has(name)) return false;
+  }
+  return hit;
+}
+
+function rewriteBody(body, vars, tree) {
   let changed = false;
   for (let i = 0; i < body.length; i += 1) {
     let lit = body[i];
-    if (lit.kind === 'Expr' && lit.negated && mentions(lit.term, vars)) {
+    if (lit.kind === 'Expr' && lit.negated && capturesRefused(lit, vars, tree)) {
       lit = wrapNegation(lit);
       body[i] = lit;
       changed = true;
     }
-    changed = rewriteLiteral(lit, vars) || changed;
+    changed = rewriteLiteral(lit, vars, tree) || changed;
   }
   return changed;
 }
@@ -223,18 +229,19 @@ function rewriteProgram(program, vars) {
   for (const mod of program.modules) {
     for (const first of mod.rules) {
       for (let rule = first; rule; rule = rule.else) {
-        changed = rewriteBody(rule.body, vars) || changed;
+        changed = rewriteBody(rule.body, vars, program.tree) || changed;
         const heads = [rule.ref, rule.key, rule.value, ...(rule.args ?? [])];
-        for (const head of heads) if (head) changed = rewriteTerm(head, vars) || changed;
+        for (const head of heads) if (head) changed = rewriteTerm(head, vars, program.tree) || changed;
       }
     }
   }
-  changed = rewriteBody(program.query, vars) || changed;
+  changed = rewriteBody(program.query, vars, program.tree) || changed;
   return changed;
 }
 
-// Safety refuses a variable bound only inside a negation; read the negation as its explicit body and
-// let safety judge again. The original refusal stands when the second judging fails too.
+// Safety refuses a variable bound only inside a negation by a virtual ref; read the negation as
+// its explicit body and let safety judge again. The original refusal stands when the second
+// judging fails too.
 onStageError((name, error, program) => {
   if (name !== 'safety') return false;
   const vars = unsafeVars(error);
@@ -246,4 +253,13 @@ onStageError((name, error, program) => {
   } catch {
     return false;
   }
+});
+
+// Safety schedules a negated expression's calls as body literals of their own, binding an
+// existential variable in the body around the negation; read those splits back as the explicit
+// bodies they are, then let safety judge the repaired program again.
+afterStages((program) => {
+  if (!repairSplitNegations(program)) return;
+  const safety = stageOf('safety');
+  if (safety) safety(program);
 });
