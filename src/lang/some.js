@@ -41,17 +41,18 @@ defineNode('Some', function* evalSome(node, env) {
 
 // ---- comparisons whose sides bind each other's variables ----
 
-const COMPARE = {
-  equal: (c) => c === 0,
-  neq: (c) => c !== 0,
-  gt: (c) => c > 0,
-  gte: (c) => c >= 0,
-  lt: (c) => c < 0,
-  lte: (c) => c <= 0,
-};
+const COMPARE_NAMES = ['equal', 'neq', 'gt', 'gte', 'lt', 'lte'];
 
 const isCompare = (term) => term?.kind === 'Call' && term.target?.kind === 'builtin'
-  && Object.hasOwn(COMPARE, term.target.name);
+  && COMPARE_NAMES.includes(term.target.name);
+
+// Whether comparison `name` holds of compare()'s ordering `c`.
+function compareHolds(name, c) {
+  if (name === 'equal') return c === 0;
+  if (name === 'neq') return c !== 0;
+  if (name.startsWith('g')) return name === 'gt' ? c > 0 : c >= 0;
+  return name === 'lt' ? c < 0 : c <= 0;
+}
 
 // The terms directly under `term` that may hold further terms.
 function childTerms(term) {
@@ -105,7 +106,7 @@ function* comparePairs(call, env) {
   for (const e0 of evalParts(parts, env)) {
     for (const [x, e1] of evaluate(a, e0)) {
       for (const [y, e2] of evaluate(b, e1)) {
-        const result = COMPARE[call.target.name](compare(x, y));
+        const result = compareHolds(call.target.name, compare(x, y));
         if (output === null) yield [result, e2];
         else for (const e3 of match(output, result, e2)) yield [true, e3];
       }
