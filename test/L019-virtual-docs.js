@@ -123,3 +123,104 @@ test('a partial object built from the base document reads under a variable segme
     [{ v: { a: 1 }, x: 'p' }],
   );
 });
+
+// Regression: the walk must be selective, as OPA's topdown evaluation is. Materialising the whole extent
+// before walking it evaluated every sibling rule, so a conflict beside the dispatch target raised where OPA
+// answers from the target alone (the desk refused PR #524 at a99f876ca424 as not_reproduced).
+test('a conflicting sibling rule does not block dynamic dispatch', () => {
+  check(
+    {
+      modules: ['package a.b\np := 1\nq := 1\nq := 2\n', 'package a.c\np := 2\n'],
+      query: 'data.a[x].p = v',
+    },
+    [{ v: 1, x: 'b' }, { v: 2, x: 'c' }],
+  );
+});
+
+test('a conflicting partial object beside the target does not block dispatch', () => {
+  check(
+    {
+      modules: ['package a.b\np := 1\nq[k] := 1 if { k := "a" }\nq[k] := 2 if { k := "a" }\n', 'package a.c\np := 2\n'],
+      query: 'data.a[x].p = v',
+    },
+    [{ v: 1, x: 'b' }, { v: 2, x: 'c' }],
+  );
+});
+
+test('a ground key through a partial object stays insulated under a variable segment', () => {
+  check(
+    {
+      modules: ['package a\np[k] := 1 if { k := "a" }\np[k] := 2 if { k := "a" }\np.q := 3\nr := 4\n'],
+      query: 'data.a[x].q = v',
+    },
+    [{ v: 3, x: 'p' }],
+  );
+});
+
+test('a strict builtin error in a sibling rule does not block dispatch', () => {
+  check(
+    {
+      modules: ['package a.b\np := 1\nq := 1 / 0\n', 'package a.c\np := 2\n'],
+      query: 'data.a[x].p = v',
+      strict: true,
+    },
+    [{ v: 1, x: 'b' }, { v: 2, x: 'c' }],
+  );
+});
+
+test('a wildcard segment ranges over nested packages', () => {
+  check({ modules: nested, query: 'data.a[_].p = v' }, [{ v: 1 }, { v: 3 }]);
+});
+
+test('a computed prefix segment may take several values', () => {
+  check(
+    {
+      modules: [
+        'package a.b\np := 1\n',
+        'package a.c\np := 2\n',
+        'package d\nq[k] := k if { k := ["b", "c"][_] }\n',
+      ],
+      query: 'data.a[data.d.q[x]][y] = v',
+    },
+    [{ v: 1, x: 'b', y: 'p' }, { v: 2, x: 'c', y: 'p' }],
+  );
+});
+
+test('a computed segment before a ref head keeps ground-prefix filtering', () => {
+  check(
+    {
+      modules: ['package test\np.q.r := 1\np.s.r := 1\np.s.r := 2\n'],
+      input: '{"k": "p"}',
+      query: 'data.test[input.k].q[x] = v',
+    },
+    [{ v: 1, x: 'r' }],
+  );
+});
+
+test('a base-only branch keeps store-path lookup', () => {
+  check(
+    {
+      modules: ['package a.c\np := 1\n'],
+      data: '{"a": {"b": [10, 20]}}',
+      query: 'data.a[x]["0"] = v',
+    },
+    [{ v: 10, x: 'b' }],
+  );
+});
+
+test('base keys merge at the node where the variable segment sits', () => {
+  check(
+    {
+      modules: ['package a.b\np := 2\n'],
+      data: '{"a": {"b": {"z": 1}}}',
+      query: 'data.a.b[x] = v',
+    },
+    [{ v: 2, x: 'p' }, { v: 1, x: 'z' }],
+  );
+});
+
+test('a default-only rule is present in dispatch and in the extent', () => {
+  const modules = ['package a.b\ndefault p := 7\n', 'package a.c\np := 2\n'];
+  check({ modules, query: 'data.a[x].p = v' }, [{ v: 7, x: 'b' }, { v: 2, x: 'c' }]);
+  check({ modules, query: 'data.a[x] = v' }, [{ v: { p: 7 }, x: 'b' }, { v: { p: 2 }, x: 'c' }]);
+});
