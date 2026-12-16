@@ -71,3 +71,55 @@ test('a comprehension over nested packages', () => {
     [{ v: ['c', 'd'] }],
   );
 });
+
+// Regression: a variable segment that reaches a partial object before any ground ref has run must still go
+// through L010's evaluator (the desk refused PR #524 for two L010 cases the head passed). Materialising the
+// document through the seed's reduced partial-object value kept the first value of a key, dropped child
+// documents and let builtin errors escape.
+const conflict = (arg) => assert.throws(
+  () => rego(arg),
+  (err) => err.code === 'eval_conflict_error' && err.message.includes('object keys must be unique'),
+);
+
+const conflicting = ['package test\np[k] := 1 if { k := "a" }\np[k] := 2 if { k := "a" }\n'];
+
+test('a key conflict raises through a variable segment into a partial object', () => {
+  conflict({ modules: conflicting, query: 'data.test.p[k] = v' });
+});
+
+test('a key conflict raises through a variable segment over the package', () => {
+  conflict({ modules: conflicting, query: 'data.test[k] = v' });
+});
+
+test('a partial object merges its child document under a variable segment', () => {
+  check(
+    { modules: ['package test\np[k] := "x" if { k := "a" }\np.q := "y"\n'], query: 'data.test.p[k] = v' },
+    [{ k: 'a', v: 'x' }, { k: 'q', v: 'y' }],
+  );
+});
+
+test('a partial object key conflicting with its child document raises', () => {
+  conflict({ modules: ['package test\np[k] := "x" if { k := "q" }\np.q := "y"\n'], query: 'data.test.p[k] = v' });
+});
+
+test('a ground key through a partial object still checks the child document', () => {
+  conflict({
+    modules: ['package test\np[k] := "x" if { k := "q" }\np.q.r := 1\n'],
+    query: 'data.test.p.q[x] = v',
+  });
+});
+
+test('a builtin error in a partial object value drops the pair, not the query', () => {
+  check({ modules: ['package test\np[k] := 1 / 0 if { k := "a" }\n'], query: 'data.test.p[k] = v' }, []);
+});
+
+test('a partial object built from the base document reads under a variable segment', () => {
+  check(
+    {
+      modules: ['package test\np[k] := v if { v := data.base[k] }\n'],
+      data: '{"base": {"a": 1}}',
+      query: 'data.test[x] = v',
+    },
+    [{ v: { a: 1 }, x: 'p' }],
+  );
+});
