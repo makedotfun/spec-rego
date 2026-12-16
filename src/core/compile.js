@@ -16,9 +16,24 @@ const reviews = [];
  * the compiler. A leaf whose checks OPA runs in an earlier stage than the one that failed throws its own error
  * there; a leaf that knows the refusal to be none of OPA's (the stage's check does not know a construct the leaf
  * brings) answers true, and the compiler goes on with the next stage. Otherwise the error stands.
+ * Reviews are asked in registration order, a review registered with a higher `priority`
+ * first: a leaf whose stage OPA runs before another leaf's review of the same refusal
+ * (recursion before the declarations review replaces a query declaration error) names it.
  */
-export function onStageError(review) {
-  reviews.push(review);
+export function onStageError(review, priority = 0) {
+  reviews.push([priority, review]);
+  reviews.sort((a, b) => b[0] - a[0]);
+}
+
+const beforeHooks = [];
+
+/**
+ * Registers `hook(program)`, run just before the stage `name` runs: a leaf whose OPA stage
+ * reads the program as an earlier stage left it (the recursion graph is built before safety
+ * reorders a body) snapshots it there.
+ */
+export function onBeforeStage(name, hook) {
+  beforeHooks.push([name, hook]);
 }
 
 const finishers = [];
@@ -40,10 +55,11 @@ export function compileProgram(modules, query) {
   for (const name of STAGES) {
     const stage = stageOf(name);
     if (stage === undefined) continue;
+    for (const [hookName, hook] of beforeHooks) if (hookName === name) hook(program);
     try {
       stage(program);
     } catch (error) {
-      if (!reviews.some((review) => review(name, error, program) === true)) throw error;
+      if (!reviews.some(([, review]) => review(name, error, program) === true)) throw error;
     }
   }
   for (const finish of finishers) finish(program);
