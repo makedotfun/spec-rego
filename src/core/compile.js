@@ -21,7 +21,20 @@ export function onStageError(review) {
   reviews.push(review);
 }
 
+const earlyReviews = [];
+const beforeHooks = new Map();
 const finishers = [];
+
+/** Registers a review run before every other review for a stage error. */
+export function onStageErrorEarly(review) {
+  earlyReviews.push(review);
+}
+
+/** Registers `before(program)`, run just before the stage `name`. */
+export function beforeStage(name, before) {
+  if (!beforeHooks.has(name)) beforeHooks.set(name, []);
+  beforeHooks.get(name).push(before);
+}
 
 /** Registers `finish(program)`, run once every stage has passed: a last rewrite of the compiled program. */
 export function afterStages(finish) {
@@ -38,12 +51,19 @@ export function compileProgram(modules, query) {
     complete.prepare(program);
   }
   for (const name of STAGES) {
+    for (const before of beforeHooks.get(name) ?? []) before(program);
     const stage = stageOf(name);
     if (stage === undefined) continue;
     try {
       stage(program);
     } catch (error) {
-      if (!reviews.some((review) => review(name, error, program) === true)) throw error;
+      if (earlyReviews.some((review) => review(name, error, program) === true)) continue;
+      try {
+        if (!reviews.some((review) => review(name, error, program) === true)) throw error;
+      } catch (thrown) {
+        if (thrown === error) throw error;
+        if (!earlyReviews.some((review) => review(name, thrown, program) === true)) throw thrown;
+      }
     }
   }
   for (const finish of finishers) finish(program);
