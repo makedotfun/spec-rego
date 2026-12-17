@@ -1,14 +1,28 @@
-// L095-annotations: METADATA comment blocks: their YAML, scopes and placement, the annotation errors. Its row is in
-// DESIGN.md "Leaves". The seed's stub: what it exports throws this leaf's not-implemented RegoError; the leaf's pull
-// request replaces it whole. It registers nothing: a compile stage is registered by its leaf's implementation, never
-// by a stub, so the seed compiles without it (DESIGN.md "Compile stages").
+// L095-annotations: the `annotations` stage: each METADATA block is read, parsed as YAML,
+// attached to its package, import or rule, checked for scope and entrypoint placement, and
+// collected into the annotation set. The stage also attaches metadata values to
+// rego.metadata.rule/chain calls inside rules, as OPA parses annotations with
+// ProcessAnnotation and rewrites those calls before evaluation.
 
-import { notImplemented } from '../core/errors.js';
+import { defineStage } from '../core/registry.js';
+import { attachAnnotations, attachRuleAnnotations } from './annotations/attach.js';
+import { moduleAnnotations } from './annotations/blocks.js';
+import { buildAnnotationSet, rewriteMetadataCalls } from './annotations/set.js';
 
-const LEAF = 'L095-annotations';
-
-// parseAnnotations(program): the `annotations` stage: each METADATA block read and attached to its rule, package or
-// document.
-export function parseAnnotations() {
-  return notImplemented(LEAF);
+/** parseAnnotations(program): the `annotations` stage over the parsed modules. */
+export function parseAnnotations(program) {
+  const modules = program.modules ?? [];
+  for (let i = 0; i < modules.length; i += 1) {
+    const mod = modules[i];
+    mod.annotations = moduleAnnotations(mod, i);
+    attachAnnotations(mod);
+    attachRuleAnnotations(mod);
+  }
+  const set = buildAnnotationSet(modules);
+  rewriteMetadataCalls(set, modules);
+  for (const mod of modules) {
+    for (const ann of mod.annotations ?? []) delete ann.targetNode;
+  }
 }
+
+defineStage('annotations', parseAnnotations);
