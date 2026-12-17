@@ -1,10 +1,14 @@
-// L046-sort: sort. Its row is in DESIGN.md "Leaves". The seed's stub: everything it registers throws this leaf's
-// not-implemented RegoError; the leaf's pull request replaces it whole.
+// L046-sort: sort, over an array or a set. OPA's builtinSort answers an array of the operand's
+// elements in ast.Compare order, the total order core/value.js's compare() already is: by type
+// first (null, boolean, number, string, array, object, set), then within the type. A set operand
+// iterates in that order already; an array is sorted with a stable sort, so elements that compare
+// equal (1 and 1.0, say) keep the order they were written in. Anything else is the operand type
+// error OPA raises, in its words.
 
-import { notImplemented } from '../core/errors.js';
+import { operandOf } from '../core/operands.js';
 import { defineBuiltin } from '../core/registry.js';
+import { arrayOf, compare } from '../core/value.js';
 
-const LEAF = 'L046-sort';
-const stub = () => notImplemented(LEAF);
-
-defineBuiltin('sort', { fn: stub });
+defineBuiltin('sort', {
+  fn: ([value]) => arrayOf([...operandOf('sort', 1, value, 'array', 'set')].sort(compare)),
+});
