@@ -1,11 +1,26 @@
-// L048-array-reverse-flatten: array.reverse, array.flatten. Its row is in DESIGN.md "Leaves". The seed's stub:
-// everything it registers throws this leaf's not-implemented RegoError; the leaf's pull request replaces it whole.
+// L048-array-reverse-flatten: array.reverse and array.flatten. Both take one array and answer a
+// new one: reverse with the elements back to front, flatten with each element that is itself an
+// array replaced by its elements, one level only (OPA's builtinArrayFlatten): an array nested
+// two deep stays an array in the answer.
+// Objects and sets are elements like any other and are kept whole. A non-array operand is the
+// type error OPA raises, in its words, named for the builtin that was called.
 
-import { notImplemented } from '../core/errors.js';
+import { operandOf } from '../core/operands.js';
 import { defineBuiltin } from '../core/registry.js';
+import { arrayOf, isArray } from '../core/value.js';
 
-const LEAF = 'L048-array-reverse-flatten';
-const stub = () => notImplemented(LEAF);
+function flattened(items) {
+  const out = [];
+  for (const item of items) {
+    if (isArray(item)) out.push(...item);
+    else out.push(item);
+  }
+  return out;
+}
 
-defineBuiltin('array.reverse', { fn: stub });
-defineBuiltin('array.flatten', { fn: stub });
+defineBuiltin('array.reverse', {
+  fn: ([value]) => arrayOf([...operandOf('array.reverse', 1, value, 'array')].reverse()),
+});
+defineBuiltin('array.flatten', {
+  fn: ([value]) => arrayOf(flattened(operandOf('array.flatten', 1, value, 'array'))),
+});
