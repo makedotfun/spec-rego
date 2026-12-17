@@ -1,16 +1,13 @@
-// L065-json-marshal: json.marshal: Go's encoding of a value. Its row is in DESIGN.md "Leaves". The seed's stub:
-// everything it registers and exports throws this leaf's not-implemented RegoError; the leaf's pull request replaces
-// it whole.
+// L065-json-marshal: json.marshal: Go's encoding of a value. Its row is in DESIGN.md "Leaves".
+//
+// OPA's v1/topdown/encoding.go (builtinJSONMarshal) with ast.JSON and encoding/json Marshal
+// under the v1 defaults, copyright The OPA Authors, Apache License 2.0 (NOTICE.md). See
+// json-marshal/value.js for the conversion and ordering, and json-marshal/string.js for the
+// escaping.
 
-import { notImplemented } from '../core/errors.js';
 import { defineBuiltin } from '../core/registry.js';
+import { marshal } from './json-marshal/value.js';
 
-const LEAF = 'L065-json-marshal';
-const stub = () => notImplemented(LEAF);
+export { marshal };
 
-defineBuiltin('json.marshal', { fn: stub });
-
-// marshal(value): the JSON text json.marshal writes for `value`.
-export function marshal() {
-  return notImplemented(LEAF);
-}
+defineBuiltin('json.marshal', { fn: ([value]) => marshal(value) });
