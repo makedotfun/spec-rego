@@ -17,7 +17,8 @@
 // and when it asks about a token it has not met that starts no later than the first one it met, which only the
 // first token of another text does (unless a template string's tokens are about: they start anew).
 
-import { notImplemented } from './errors.js';
+import { CODES, notImplemented, regoError } from './errors.js';
+import { num } from './number.js';
 
 const PLAIN_TYPES = new Set(['ident', 'keyword', 'punct', 'number', 'string', 'eof']);
 
@@ -36,8 +37,25 @@ function drop() {
   nested = false;
 }
 
-/** The lexeme of `.`: the token the lexer core builds for a punctuation mark, noted for keywordRef. */
+// `.5` where a term may start is a number, 0.5 (parser.go parseNumber); right behind a name or a closing bracket the
+// dot belongs to a ref. The digits may start with zeros.
+const FRACTION = /(?<![\w\])}"`])\.[0-9]+(?:[eE][+-]?[0-9]+)?/y;
+
+function lexFraction(scanner, nl) {
+  const { pos: start, line, col, source } = scanner;
+  FRACTION.lastIndex = start;
+  const found = FRACTION.exec(source);
+  if (found === null) return null;
+  for (let i = 0; i < found[0].length; i += 1) scanner.advance();
+  if (/[\w.]/.test(scanner.peek())) throw regoError(CODES.parse, 'illegal number format');
+  const text = `0${found[0]}`;
+  return { type: 'number', value: num(text), text, start, end: scanner.pos, line, col, nl };
+}
+
+/** The lexeme of `.`: a fraction's number, or the token of the punctuation mark, noted for keywordRef. */
 export function lexDot(scanner, nl) {
+  const fraction = lexFraction(scanner, nl);
+  if (fraction !== null) return fraction;
   if (first !== null) drop();
   let text = texts.find((known) => known.scanner === scanner);
   if (text === undefined) {
