@@ -64,3 +64,12 @@ test('a non-set operand is OPA\'s operand type error, strict or undefined', () =
   assert.equal(run('x := input & {1}', { input: '1' }), '[]');
   assert.equal(run('x := union({{1}, input})', { input: '2' }), '[]');
 });
+
+test('set operations compose over nested and scalar elements', () => {
+  assert.deepEqual(value('{true, false, null} & {false, null, 1}'), [null, false]);
+  assert.deepEqual(value('union({{{1}, {2}}, {{2}, {3}}})'), [[1], [2], [3]]);
+  assert.deepEqual(value('intersection({{true}, {true, false}})'), [true]);
+  assert.deepEqual(value('intersection({{1, 2}, {2, 3}, {2}})'), [2]);
+  assert.deepEqual(value('({1, 2, 3} & {2, 3, 4}) | {5}'), [2, 3, 5]);
+  assert.deepEqual(value('{1, 1, 2} | {2, 2, 3}'), [1, 2, 3]);
+});
