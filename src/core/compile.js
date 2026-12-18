@@ -5,7 +5,8 @@
 // RegoError holding all it found, in OPA's order, and the stages after it never run, as OPA's compiler stops at the
 // first stage that fails.
 
-import { ruleOf, STAGES, stageOf } from './registry.js';
+import { preparations } from './landed.js';
+import { STAGES, stageOf } from './registry.js';
 
 export { STAGES };
 
@@ -17,8 +18,10 @@ const reviews = [];
  * there; a leaf that knows the refusal to be none of OPA's (the stage's check does not know a construct the leaf
  * brings) answers true, and the compiler goes on with the next stage. Otherwise the error stands.
  */
-export function onStageError(review) {
-  reviews.push(review);
+export function onStageError(review, { first = false } = {}) {
+  // A stage that must precede even a throwing review can request first refusal.
+  if (first) reviews.unshift(review);
+  else reviews.push(review);
 }
 
 const finishers = [];
@@ -31,12 +34,8 @@ export function afterStages(finish) {
 /** The program of the parsed `modules` (Module nodes, in the order given) and `query` (a body), compiled. */
 export function compileProgram(modules, query) {
   const program = { modules, query, tree: null };
-  // A rule kind may need the parsed program readied before any stage judges it (the
-  // complete leaf's ground non-string query segments); most register no such step.
-  const complete = ruleOf('complete');
-  if (complete !== null && typeof complete === 'object' && typeof complete.prepare === 'function') {
-    complete.prepare(program);
-  }
+  // Prepare parsed syntax before any stage can reject it (including checks inside modules).
+  for (const prepare of preparations()) prepare(program);
   for (const name of STAGES) {
     const stage = stageOf(name);
     if (stage === undefined) continue;
