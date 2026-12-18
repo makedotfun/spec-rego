@@ -18,6 +18,7 @@
 // first token of another text does (unless a template string's tokens are about: they start anew).
 
 import { notImplemented } from './errors.js';
+import { num } from './number.js';
 
 const PLAIN_TYPES = new Set(['ident', 'keyword', 'punct', 'number', 'string', 'eof']);
 
@@ -38,7 +39,35 @@ function drop() {
 
 /** The lexeme of `.`: the token the lexer core builds for a punctuation mark, noted for keywordRef. */
 export function lexDot(scanner, nl) {
+  // A new token stream must never inherit keyword-dot bookkeeping from an
+  // earlier parse. This applies equally to a punctuation dot and a number.
   if (first !== null) drop();
+
+  // OPA accepts .5, .0e+4 and -.5 as numeric literals. The dot here is the
+  // beginning of the number, NOT a reference selector (data.0 is invalid).
+  // Preserve the original lexeme and positions; only the numeric *value*
+  // needs the leading zero required by RegoNumber's JSON-number invariant.
+  const digit = (c) => c >= '0' && c <= '9';
+  if (digit(scanner.peek(1))) {
+    const { pos: start, line, col } = scanner;
+    scanner.advance();
+    while (digit(scanner.peek())) scanner.advance();
+    if (scanner.peek() === 'e' || scanner.peek() === 'E') {
+      scanner.advance();
+      if (scanner.peek() === '+' || scanner.peek() === '-') scanner.advance();
+      if (!digit(scanner.peek())) scanner.fail('invalid number exponent');
+      while (digit(scanner.peek())) scanner.advance();
+    }
+    const tail = scanner.peek();
+    if ((tail >= 'a' && tail <= 'z') || (tail >= 'A' && tail <= 'Z') || tail === '_') {
+      scanner.fail('invalid character after number');
+    }
+    const text = scanner.source.slice(start, scanner.pos);
+    // The settled unary-minus parser constructs num('-' + token.text).
+    // Expose normalized number text to that parser, retain raw input separately.
+    const normalized = '0' + text;
+    return { type: 'number', value: num(normalized), text: normalized, rawText: text, start, end: scanner.pos, line, col, nl };
+  }
   let text = texts.find((known) => known.scanner === scanner);
   if (text === undefined) {
     text = { scanner, dots: new Map() };
