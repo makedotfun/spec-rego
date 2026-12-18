@@ -52,3 +52,16 @@ test('a wrong-typed operand is undefined, or strict, the eval_type_error', () =>
     );
   }
 });
+
+test('count is shallow, deduplicates equal keys, and composes in expressions', () => {
+  // Nested collections contribute one element each: count never recurses.
+  assert.equal(bound('x := count([[1, 2], [3], []])'), 3);
+  assert.equal(bound('x := count({"a": [1, 2, 3], "b": {"c": 1, "d": 2}})'), 2);
+  // Equal keys are one key, however spelled: 1 and 1.0, and a repeated array key.
+  assert.equal(bound('x := count({1: "a", 1.0: "b"})'), 1);
+  assert.equal(bound('x := count({[1, 2]: "a", [1, 2]: "b", {1, 2}: "c"})'), 2);
+  // A flag is two regional-indicator code points; a NUL is an ordinary code point.
+  assert.equal(bound('x := count("🇮🇩")'), 2);
+  assert.equal(bound('x := count("a\\u0000b")'), 3);
+  assert.equal(bound('x := count([1, 2]) + count("abc")'), 5);
+});
