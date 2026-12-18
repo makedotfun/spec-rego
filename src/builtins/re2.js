@@ -1,18 +1,29 @@
-// L073-re2: The RE2 engine, Go's regexp syntax and leftmost-first matching, regex.match, regex.is_valid. Its row is
-// in DESIGN.md "Leaves". The seed's stub: everything it registers and exports throws this leaf's not-implemented
-// RegoError; the leaf's pull request replaces it whole.
+// L073. regex.is_valid only parses and returns false on non-string input. regex.match checks both
+// string operands before compilation. The engine is core/re2.js.
 
-import { notImplemented } from '../core/errors.js';
+import { RegoError } from '../core/errors.js';
+import { operandOf } from '../core/operands.js';
+import { compileRegex } from '../core/re2.js';
 import { defineBuiltin } from '../core/registry.js';
 
-const LEAF = 'L073-re2';
-const stub = () => notImplemented(LEAF);
+export { compileRegex };
 
-defineBuiltin('regex.match', { fn: stub });
-defineBuiltin('regex.is_valid', { fn: stub });
-
-// compileRegex(pattern): the compiled RE2 program of `pattern` ({exec(text, from)}), or a RegoError of Go's parse
-// message.
-export function compileRegex() {
-  return notImplemented(LEAF);
+function valid([pattern]) {
+  if (typeof pattern !== 'string') return false;
+  try {
+    compileRegex(pattern, undefined, { validateOnly: true });
+    return true;
+  } catch (error) {
+    if (error instanceof RegoError) return false;
+    throw error;
+  }
 }
+
+function match([pattern, text], { name }) {
+  operandOf(name, 1, pattern, 'string');
+  operandOf(name, 2, text, 'string');
+  return compileRegex(pattern, name).match(text);
+}
+
+defineBuiltin('regex.match', { fn: match });
+defineBuiltin('regex.is_valid', { fn: valid });
