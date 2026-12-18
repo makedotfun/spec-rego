@@ -9,7 +9,7 @@
 import { CODES, regoError } from '../../core/errors.js';
 import { defineHook, ruleOf } from '../../core/registry.js';
 import { childOf } from '../../core/rule-tree.js';
-import { equal, objectOf } from '../../core/value.js';
+import { equal, isObject, objectOf } from '../../core/value.js';
 
 const CONFLICT = 'object keys must be unique';
 
@@ -83,6 +83,21 @@ defineHook('extent', extent);
 export const childDocument = (child, ctx) => (child.rules !== null
   ? wholeValue(child.rules, ctx)
   : extent(child, ctx));
+
+/**
+ * The virtual document `doc` with the base document `base` merged under it at this node, as the seed's
+ * mergeDocs merges it: base keys the virtual document does not hold stand, a shared key's virtual document
+ * stands whole, an empty virtual object leaves the base document standing, and an undefined virtual
+ * document (a function, an undefined complete rule) is the base document. Deeper merging is L020's.
+ */
+export function mergeDocument(base, doc) {
+  if (doc === undefined) return base;
+  if (base === undefined) return doc;
+  if (isObject(base) && isObject(doc)) {
+    return doc.size === 0 ? base : objectOf([...base.entries(), ...doc.entries()]);
+  }
+  return isObject(doc) && doc.size === 0 ? base : doc;
+}
 
 // A ground key through a partial object, as L010 answers it: its lookup, and a child document at the same
 // key must agree. Returns the hit, or undefined when the key is left to the child node.

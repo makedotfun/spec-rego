@@ -17,12 +17,17 @@
 // a ref-head set is rewritten with its concrete prefix and handed back to the intercept chain, so L018's
 // ground-prefix filtering applies even when a prefix segment was computed (data.test[input.k].q[x]).
 //
-// The base document merges only at the node where the unbound segment sits, as the seed's mergeDocs merges
-// it there (deeper merging is L020's): base keys range alongside virtual children, a defined virtual child
-// shadows the base value at its key, and a base-only branch keeps store-path lookup for the rest of the ref.
-// Documents materialise through the landed rule evaluators, never the seed's reduced ones (whose partial
-// object keeps the first value of a key and drops child documents): the demand L010/L018 put on the context
-// cache when their ref handling runs is put on first here.
+// The base document is tracked alongside every node the walk descends to, and merges at each such node as
+// the seed's mergeDocs merges it there (one level: a shared key's virtual document stands whole; deeper
+// merging is L020's). Dropping it at a child package or a partial object would lose base keys the seed's
+// walk already answers (data.a[x].z where only the base document holds z under a.b, or under a partial
+// object a.p). Base keys range alongside virtual children, an undefined virtual document (a function, an
+// undefined complete rule) leaves the base value standing, a defined non-object document shadows it, and a
+// base-only branch keeps store-path lookup for the rest of the ref. A non-object base document at a package
+// node never materialises the extent: the virtual children range, and only an empty package ranges over the
+// base value itself. Documents materialise through the landed rule evaluators, never the seed's reduced
+// ones (whose partial object keeps the first value of a key and drops child documents): the demand
+// L010/L018 put on the context cache when their ref handling runs is put on first here.
 
 import { evaluate, intercept, match } from '../core/eval.js';
 import { bareNames } from '../core/iteration.js';
@@ -30,9 +35,8 @@ import { childOf } from '../core/rule-tree.js';
 import { entriesOf } from '../core/rule-values.js';
 import { compare, isObject } from '../core/value.js';
 import { baseStep, valueStep } from './eval/lookup.js';
-import { mergeDocs } from './eval/rules.js';
 import {
-  ensureDocumentCache, extent, isRefSet, objectHit, wholeValue,
+  ensureDocumentCache, extent, isRefSet, mergeDocument, objectHit, wholeValue,
 } from './virtual-docs/documents.js';
 
 const DELEGATE = Object.freeze({});
@@ -42,8 +46,8 @@ const isUnboundSeg = (seg, env) => (seg.kind === 'Var' && !env.isBound(seg.name)
   || bareNames([seg]).some((name) => !env.isBound(name));
 
 // Hand the ref back to the intercept chain with its concrete prefix written as constants: a ref-head set then
-// gets L018's ground-prefix filtering, and a base-only or empty-package path gets the core's walk, without
-// re-evaluating the segments that produced the prefix (their bindings ride along in `env`).
+// gets L018's ground-prefix filtering, without re-evaluating the segments that produced the prefix (their
+// bindings ride along in `env`).
 function delegate(ref, keys, index, env) {
   const rewritten = {
     ...ref,
@@ -53,75 +57,71 @@ function delegate(ref, keys, index, env) {
   return evaluate(rewritten, env);
 }
 
-// The state a child node contributes when the walk descends to it beside the base value `baseChild` at the
-// same key: an undefined document (a function, an undefined complete rule) leaves the base value standing, a
-// defined one shadows it. Null when neither stands. A partial object, set or ref-head child is defined
-// without evaluating its whole value, so a ground segment below it stays insulated from its other keys.
-function childState(child, baseChild, ctx) {
+// The state a child node contributes beside the base value `baseChild` at the same key. The base value rides
+// along unevaluated: whether the child's document is undefined, an object the base keys merge into, or a
+// defined non-object shadowing it is decided only where the ref actually reads the document, so a complete
+// rule beside the dispatch target is not evaluated merely for ranging over its key. Null when neither a
+// child nor a base value stands.
+function childState(child, baseChild) {
   if (child === undefined) return baseChild === undefined ? null : { value: baseChild, base: true };
-  if (child.rules === null) return { node: child, base: undefined, merge: false };
-  if (child.rules.kind === 'function') {
-    return baseChild === undefined ? null : { value: baseChild, base: true };
-  }
-  if (child.rules.kind === 'complete') {
-    const value = wholeValue(child.rules, ctx);
-    if (value !== undefined) return { value, base: false };
-    return baseChild === undefined ? null : { value: baseChild, base: true };
-  }
-  return { node: child, base: undefined, merge: false };
+  return { node: child, base: baseChild };
 }
 
-function stepValue(value, keys, from, step) {
-  let cur = value;
-  for (let i = from; i < keys.length && cur !== undefined; i += 1) cur = step(cur, keys[i]);
-  return cur;
+// One ground step from a node state at `key`, or null when the ref is undefined there, or DELEGATE at a
+// ref-head set. A partial object is read with L010's lookup, insulated from other keys; a key it leaves
+// undefined falls to the child node or the base value. Any other rule set's whole value decides: undefined
+// (a function, an undefined complete rule) leaves the base value standing, an object merges the base keys
+// under its own, a defined non-object shadows the base value whole.
+function stepState(state, key, ctx) {
+  const { node } = state;
+  const baseChild = state.base !== undefined ? baseStep(state.base, key) : undefined;
+  if (node.rules === null) return childState(childOf(node, key), baseChild);
+  if (isRefSet(node.rules)) return DELEGATE;
+  if (node.rules.kind === 'object') {
+    const hit = objectHit(node, key, ctx);
+    if (hit !== undefined) return { value: hit, base: false };
+    return childState(childOf(node, key), baseChild);
+  }
+  const whole = wholeValue(node.rules, ctx);
+  if (whole === undefined) return childState(undefined, baseChild);
+  const hit = valueStep(whole, key);
+  if (hit !== undefined) return { value: hit, base: false };
+  return isObject(whole) ? childState(undefined, baseChild) : null;
 }
 
-// The walk state at the concrete prefix `keys`, or DELEGATE when the core or L018 answers the ref better
-// (no node there, an empty package, or a ref-head set on the way). The base document is tracked alongside
-// the tree so it can merge at the node where the unbound segment sits.
+// The walk state at the concrete prefix `keys`, or DELEGATE at a ref-head set on the way, or null when the
+// prefix is already undefined. The base document is tracked alongside the tree at every node, so it merges
+// wherever the unbound segment sits, not only at the first node it meets.
 function initialState(keys, env) {
-  const { ctx } = env;
-  let node = ctx.program.tree;
-  let base = ctx.data;
-  for (let i = 0; i < keys.length; i += 1) {
-    const key = keys[i];
-    if (node === undefined) {
-      base = base !== undefined ? baseStep(base, key) : undefined;
-      continue;
-    }
-    if (node.rules !== null) {
-      if (isRefSet(node.rules)) return DELEGATE;
-      if (node.rules.kind === 'object') {
-        const hit = objectHit(node, key, ctx);
-        if (hit !== undefined) return { value: stepValue(hit, keys, i + 1, valueStep), base: false };
-        node = childOf(node, key);
-      } else {
-        const value = wholeValue(node.rules, ctx);
-        return { value: stepValue(value, keys, i + 1, valueStep), base: false };
-      }
+  let state = { node: env.ctx.program.tree, base: env.ctx.data };
+  for (const key of keys) {
+    if (state === null || state === DELEGATE) return state;
+    if ('value' in state) {
+      const value = state.value === undefined
+        ? undefined
+        : (state.base ? baseStep : valueStep)(state.value, key);
+      state = value === undefined ? null : { value, base: state.base };
     } else {
-      node = childOf(node, key);
+      state = stepState(state, key, env.ctx);
     }
-    base = base !== undefined ? baseStep(base, key) : undefined;
   }
-  if (node === undefined || (node.rules === null && node.children.size === 0 && keys.length > 0)) return DELEGATE;
-  if (node.rules !== null) return { node, base: undefined, merge: false };
-  return { node, base, merge: true };
+  if (state !== null && state !== DELEGATE && 'node' in state && isRefSet(state.node.rules)) return DELEGATE;
+  return state;
 }
 
-// The document a state stands for when the ref ends there.
+// The document a state stands for when the ref ends there: the node's extent or whole value, with the base
+// document merged under it at this node.
 function documentValue(state, ctx) {
   if ('value' in state) return state.value;
-  if (state.node.rules !== null) return wholeValue(state.node.rules, ctx);
-  return state.merge && state.base !== undefined ? mergeDocs(state.base, state.node, ctx) : extent(state.node, ctx);
+  const doc = state.node.rules !== null ? wholeValue(state.node.rules, ctx) : extent(state.node, ctx);
+  return mergeDocument(state.base, doc);
 }
 
 // The [key, child, baseValue] triples an unbound segment ranges over at a package node: virtual children and
-// (where the base document merges here) base object keys, in OPA's key order, a shared key once.
+// base object keys, in OPA's key order, a shared key once.
 function* branchKeys(state) {
   const children = [...state.node.children.values()].sort((a, b) => compare(a.key, b.key));
-  const baseEntries = state.merge && isObject(state.base) ? state.base.entries() : [];
+  const baseEntries = isObject(state.base) ? state.base.entries() : [];
   let i = 0;
   let j = 0;
   while (i < children.length || j < baseEntries.length) {
@@ -151,28 +151,63 @@ function* walkValueEntries(state, ref, index, keys, env) {
   }
 }
 
+// The entries an unbound segment ranges over at a rule node: the whole value's entries, with base object keys
+// the virtual document does not hold merged in (tagged, so a base-only branch keeps store-path lookup). An
+// undefined document ranges over the base value itself; a defined non-object shadows it.
+function* ruleEntries(state, ctx) {
+  const whole = wholeValue(state.node.rules, ctx);
+  if (whole === undefined) {
+    for (const [key, value] of entriesOf(state.base)) yield [key, { value, base: true }];
+    return;
+  }
+  const virtual = entriesOf(whole);
+  if (!isObject(whole) || !isObject(state.base)) {
+    for (const [key, value] of virtual) yield [key, { value, base: false }];
+    return;
+  }
+  const baseEntries = state.base.entries();
+  let i = 0;
+  let j = 0;
+  while (i < virtual.length || j < baseEntries.length) {
+    const order = virtual[i] === undefined ? 1
+      : baseEntries[j] === undefined ? -1 : compare(virtual[i][0], baseEntries[j][0]);
+    if (order < 0) {
+      yield [virtual[i][0], { value: virtual[i][1], base: false }];
+      i += 1;
+    } else if (order > 0) {
+      yield [baseEntries[j][0], { value: baseEntries[j][1], base: true }];
+      j += 1;
+    } else {
+      yield [virtual[i][0], { value: virtual[i][1], base: false }];
+      i += 1;
+      j += 1;
+    }
+  }
+}
+
 function* walkUnbound(state, ref, index, keys, env) {
   const seg = ref.path[index];
   if ('value' in state) return yield* walkValueEntries(state, ref, index, keys, env);
   if (state.node.rules !== null) {
     if (isRefSet(state.node.rules)) return yield* delegate(ref, keys, index, env);
-    const value = wholeValue(state.node.rules, env.ctx);
-    return yield* walkValueEntries({ value, base: false }, ref, index, keys, env);
+    for (const [key, next] of ruleEntries(state, env.ctx)) {
+      for (const bound of match(seg, key, env)) {
+        yield* walk(next, ref, index + 1, [...keys, key], bound);
+      }
+    }
+    return;
   }
-  if (state.merge && state.base !== undefined && !isObject(state.base)) {
-    // A non-object base document at a package node: the seed's merge decides whole (extent, or the base
-    // itself when the extent is empty), so materialise that one document.
-    const doc = mergeDocs(state.base, state.node, env.ctx);
-    return yield* walkValueEntries({ value: doc, base: doc === state.base }, ref, index, keys, env);
+  if (state.node.children.size === 0 && state.base !== undefined && !isObject(state.base)) {
+    // An empty package over a non-object base document is that document, as mergeDocs answers it.
+    return yield* walkValueEntries({ value: state.base, base: true }, ref, index, keys, env);
   }
   for (const [key, child, baseChild] of branchKeys(state)) {
     for (const bound of match(seg, key, env)) {
-      const next = childState(child, baseChild, env.ctx);
+      const next = childState(child, baseChild);
       if (next !== null) yield* walk(next, ref, index + 1, [...keys, key], bound);
     }
   }
 }
-
 
 function* descend(state, key, ref, index, keys, env) {
   const nextKeys = [...keys, key];
@@ -183,31 +218,8 @@ function* descend(state, key, ref, index, keys, env) {
     if (value !== undefined) yield* walk({ value, base: state.base }, ref, index + 1, nextKeys, env);
     return;
   }
-  const { node } = state;
-  if (node.rules !== null) {
-    if (isRefSet(node.rules)) return yield* delegate(ref, nextKeys, index + 1, env);
-    if (node.rules.kind === 'object') {
-      const hit = objectHit(node, key, env.ctx);
-      if (hit !== undefined) return yield* walk({ value: hit, base: false }, ref, index + 1, nextKeys, env);
-      const next = childState(childOf(node, key), undefined, env.ctx);
-      if (next !== null) yield* walk(next, ref, index + 1, nextKeys, env);
-      return;
-    }
-    const whole = wholeValue(node.rules, env.ctx);
-    const value = whole === undefined ? undefined : valueStep(whole, key);
-    if (value !== undefined) yield* walk({ value, base: false }, ref, index + 1, nextKeys, env);
-    return;
-  }
-  if (state.merge && state.base !== undefined && !isObject(state.base)) {
-    const doc = mergeDocs(state.base, node, env.ctx);
-    const value = (doc === state.base ? baseStep : valueStep)(doc, key);
-    if (value !== undefined) {
-      yield* walk({ value, base: doc === state.base }, ref, index + 1, nextKeys, env);
-    }
-    return;
-  }
-  const baseChild = state.merge && state.base !== undefined ? baseStep(state.base, key) : undefined;
-  const next = childState(childOf(node, key), baseChild, env.ctx);
+  const next = stepState(state, key, env.ctx);
+  if (next === DELEGATE) return yield* delegate(ref, nextKeys, index + 1, env);
   if (next !== null) yield* walk(next, ref, index + 1, nextKeys, env);
 }
 
@@ -244,7 +256,7 @@ function* evalVirtualRef(ref, env, next) {
   for (const prefix of prefixes(ref.path, env)) {
     const state = initialState(prefix.keys, prefix.env);
     if (state === DELEGATE) yield* delegate(ref, prefix.keys, prefix.index, prefix.env);
-    else yield* walk(state, ref, prefix.index, prefix.keys, prefix.env);
+    else if (state !== null) yield* walk(state, ref, prefix.index, prefix.keys, prefix.env);
   }
 }
 

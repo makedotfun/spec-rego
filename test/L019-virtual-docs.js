@@ -224,3 +224,63 @@ test('a default-only rule is present in dispatch and in the extent', () => {
   check({ modules, query: 'data.a[x].p = v' }, [{ v: 7, x: 'b' }, { v: 2, x: 'c' }]);
   check({ modules, query: 'data.a[x] = v' }, [{ v: { p: 7 }, x: 'b' }, { v: { p: 2 }, x: 'c' }]);
 });
+
+// Regression: the base document must ride along under every node the walk descends to. Dropping it at a
+// child package or a partial object lost base keys the seed's walk already answered, so a dispatch that
+// only the base document can answer returned nothing (the desk refused PR #524 at e60f7d1f7d0f as
+// not_reproduced).
+test('base keys under a child package merge in dispatch and in the document', () => {
+  const modules = ['package a.b\np := 2\n', 'package a.c\np := 3\n'];
+  const data = '{"a": {"b": {"z": 1}}}';
+  check({ modules, data, query: 'data.a[x][y] = v' }, [
+    { v: 2, x: 'b', y: 'p' }, { v: 1, x: 'b', y: 'z' }, { v: 3, x: 'c', y: 'p' },
+  ]);
+  check({ modules, data, query: 'data.a[x].z = v' }, [{ v: 1, x: 'b' }]);
+  check({ modules, data, query: 'data.a[x] = v' }, [
+    { v: { p: 2, z: 1 }, x: 'b' }, { v: { p: 3 }, x: 'c' },
+  ]);
+});
+
+test('base keys under an empty package stand beside its siblings', () => {
+  const modules = ['package a.b\n', 'package a.c\nq := 2\n'];
+  const data = '{"a": {"b": {"z": 1}}}';
+  check({ modules, data, query: 'data.a[x] = v' }, [{ v: { z: 1 }, x: 'b' }, { v: { q: 2 }, x: 'c' }]);
+  check({ modules, data, query: 'data.a[x].z = v' }, [{ v: 1, x: 'b' }]);
+});
+
+test('base keys beside a partial object merge under a variable segment', () => {
+  const modules = ['package a.b\np[k] := "x" if { k := "a" }\n'];
+  const data = '{"a": {"b": {"z": 9}}}';
+  check({ modules, data, query: 'data.a[x].z = v' }, [{ v: 9, x: 'b' }]);
+  check({ modules, data, query: 'data.a[x][y] = v' }, [
+    { v: { a: 'x' }, x: 'b', y: 'p' }, { v: 9, x: 'b', y: 'z' },
+  ]);
+});
+
+test('base keys beside a complete object value merge under a variable segment', () => {
+  const modules = ['package a.b\np := {"a": 1}\n'];
+  const data = '{"a": {"b": {"z": 9}}}';
+  check({ modules, data, query: 'data.a[x][y] = v' }, [
+    { v: { a: 1 }, x: 'b', y: 'p' }, { v: 9, x: 'b', y: 'z' },
+  ]);
+  check({ modules, data, query: 'data.a[x].z = v' }, [{ v: 9, x: 'b' }]);
+});
+
+test('base keys beside a function stand, and a conflicting sibling stays unevaluated', () => {
+  check(
+    {
+      modules: ['package a.b\nf(x) := x\np := 1\n'],
+      data: '{"a": {"b": {"z": 1}}}',
+      query: 'data.a.b[x] = v',
+    },
+    [{ v: 1, x: 'p' }, { v: 1, x: 'z' }],
+  );
+  check(
+    {
+      modules: ['package a.b\np := 1\nq := 1\nq := 2\n', 'package a.c\np := 2\n'],
+      data: '{"a": {"d": 5}}',
+      query: 'data.a[x].p = v',
+    },
+    [{ v: 1, x: 'b' }, { v: 2, x: 'c' }],
+  );
+});
