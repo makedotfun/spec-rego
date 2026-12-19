@@ -1,11 +1,30 @@
-// L068-walk: walk: every [path, value] of a document, as a relation. Its row is in DESIGN.md "Leaves". The seed's
-// stub: everything it registers throws this leaf's not-implemented RegoError; the leaf's pull request replaces it
-// whole.
+// L068-walk: walk(x) relation yielding every [path, value] of a Rego value in pre-order.
 
-import { notImplemented } from '../core/errors.js';
+import { num } from '../core/number.js';
 import { defineBuiltin } from '../core/registry.js';
+import { arrayOf, isArray, isObject, isSet } from '../core/value.js';
 
-const LEAF = 'L068-walk';
-const stub = () => notImplemented(LEAF);
+function* walkValue(node, path) {
+  yield arrayOf([arrayOf(path), node]);
+  if (isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) {
+      yield* walkValue(node[i], [...path, num(i)]);
+    }
+    return;
+  }
+  if (isObject(node)) {
+    for (const [key, val] of node.entries()) {
+      yield* walkValue(val, [...path, key]);
+    }
+    return;
+  }
+  if (isSet(node)) {
+    for (const elem of node.values()) {
+      yield* walkValue(elem, [...path, elem]);
+    }
+  }
+}
 
-defineBuiltin('walk', { fn: stub });
+defineBuiltin('walk', {
+  relation: (args) => walkValue(args[0], []),
+});
