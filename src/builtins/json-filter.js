@@ -1,10 +1,9 @@
-// L062-json-filter: json.filter. Its row is in DESIGN.md "Leaves". The seed's stub: everything it registers throws
-// this leaf's not-implemented RegoError; the leaf's pull request replaces it whole.
+// L062-json-filter: json.filter, the part of an object its paths name. The path syntax, the path tree and the
+// walk are G03's shared helper in ./json-filter/paths.js, which json.remove (L063) reads the same way.
 
-import { notImplemented } from '../core/errors.js';
 import { defineBuiltin } from '../core/registry.js';
+import { applyJsonPaths } from './json-filter/paths.js';
 
-const LEAF = 'L062-json-filter';
-const stub = () => notImplemented(LEAF);
-
-defineBuiltin('json.filter', { fn: stub });
+defineBuiltin('json.filter', {
+  fn: ([object, paths]) => applyJsonPaths('json.filter', object, paths, false),
+});

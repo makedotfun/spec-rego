@@ -1,10 +1,12 @@
-// L063-json-remove: json.remove. Its row is in DESIGN.md "Leaves". The seed's stub: everything it registers throws
-// this leaf's not-implemented RegoError; the leaf's pull request replaces it whole.
+// L063-json-remove: json.remove, an object with the branches its paths name dropped. It shares G03's path
+// syntax, path tree and walk with json.filter (L062): the helper is in L062's owned directory, and the group
+// lands as one pull request, so this file imports it from there.
 
-import { notImplemented } from '../core/errors.js';
 import { defineBuiltin } from '../core/registry.js';
+import { applyJsonPaths } from './json-filter/paths.js';
 
-const LEAF = 'L063-json-remove';
-const stub = () => notImplemented(LEAF);
+function jsonRemove([object, paths]) {
+  return applyJsonPaths('json.remove', object, paths, true);
+}
 
-defineBuiltin('json.remove', { fn: stub });
+defineBuiltin('json.remove', { fn: jsonRemove });
