@@ -1,10 +1,5 @@
-// L063-json-remove: json.remove. Its row is in DESIGN.md "Leaves". The seed's stub: everything it registers throws
-// this leaf's not-implemented RegoError; the leaf's pull request replaces it whole.
-
-import { notImplemented } from '../core/errors.js';
+// L063-json-remove. Drop paths together so indexes always refer to the original array.
 import { defineBuiltin } from '../core/registry.js';
+import { project } from './json-filter/paths.js';
 
-const LEAF = 'L063-json-remove';
-const stub = () => notImplemented(LEAF);
-
-defineBuiltin('json.remove', { fn: stub });
+defineBuiltin('json.remove', { fn: (args) => project('json.remove', args, false) });
