@@ -1,0 +1,3 @@
+# L062-json-filter
+
+`json.filter(object, paths)`: paths are `a/b/c` strings or segment arrays in a set/array, read into the same path tree as `json.remove` (G03). String paths follow OPA's parsePath (`""` is the root, one leading `/` dropped, `~1`/`~0` unescaped in that order); segment arrays are literal. A terminal path keeps its whole subtree and wins over longer paths in either order; arrays keep only named indices, compacted in order; descending past a scalar or set keeps that value; missing branches are omitted, empty branches stay empty. Input unmutated, iterative rebuild; error wording mirrors `json.remove`.
