@@ -1,18 +1,52 @@
-// L054-types: is_array, is_boolean, is_null, is_number, is_object, is_set, is_string, type_name. Its row is in
-// DESIGN.md "Leaves". The seed's stub: everything it registers throws this leaf's not-implemented RegoError; the
-// leaf's pull request replaces it whole.
-
-import { notImplemented } from '../core/errors.js';
+// L054 w2: is_array, is_boolean, is_null, is_number, is_object,
+// is_set, is_string, type_name.
 import { defineBuiltin } from '../core/registry.js';
+import { isArray, isObject, isSet } from '../core/value.js';
 
-const LEAF = 'L054-types';
-const stub = () => notImplemented(LEAF);
+// Every Rego value has exactly one of the seven OPA type names.
+// Null, booleans and strings are plain JavaScript values; arrays,
+// objects and sets are recognised by the core predicates; anything
+// left over is a number (a RegoNumber), the only remaining type.
+function typeNameOf(value) {
+  if (value === null) {
+    return 'null';
+  }
+  if (typeof value === 'boolean') {
+    return 'boolean';
+  }
+  if (typeof value === 'string') {
+    return 'string';
+  }
+  if (isArray(value)) {
+    return 'array';
+  }
+  if (isObject(value)) {
+    return 'object';
+  }
+  if (isSet(value)) {
+    return 'set';
+  }
+  return 'number';
+}
 
-defineBuiltin('is_array', { fn: stub });
-defineBuiltin('is_boolean', { fn: stub });
-defineBuiltin('is_null', { fn: stub });
-defineBuiltin('is_number', { fn: stub });
-defineBuiltin('is_object', { fn: stub });
-defineBuiltin('is_set', { fn: stub });
-defineBuiltin('is_string', { fn: stub });
-defineBuiltin('type_name', { fn: stub });
+function isType(name) {
+  return ([value]) => typeNameOf(value) === name;
+}
+
+defineBuiltin('is_array', { fn: isType('array') });
+
+defineBuiltin('is_boolean', { fn: isType('boolean') });
+
+defineBuiltin('is_null', { fn: isType('null') });
+
+defineBuiltin('is_number', { fn: isType('number') });
+
+defineBuiltin('is_object', { fn: isType('object') });
+
+defineBuiltin('is_set', { fn: isType('set') });
+
+defineBuiltin('is_string', { fn: isType('string') });
+
+defineBuiltin('type_name', {
+  fn: ([value]) => typeNameOf(value),
+});
