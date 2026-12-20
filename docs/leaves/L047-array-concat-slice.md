@@ -31,3 +31,4 @@ A wrong operand type throws `eval_type_error` in OPA's words — `<name>: operan
 - `test/L047-array-concat-slice.js` — concat and slice behaviour, index clamping, and the strict-mode error
   messages above.
 - `docs/leaves/L047-array-concat-slice.md` — this note.
+Wave 3 cases are posted; this head is submitted for the desk check.
