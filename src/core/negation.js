@@ -12,9 +12,18 @@ import { lifted } from './negation-lift.js';
 const KEYWORD_IMPORTS = new Set(['future.keywords.not', 'future.keywords', 'rego.v2']);
 const pathOf = ({ path }) => [path.head.name, ...path.path.map((seg) => seg.value)].join('.');
 
+let intercepting = false;
+
 // The negated literals of a module that imports the keyword, and those of the query: OPA's compiler reads `==`
-// differently in a query and in a module.
+// differently in a query and in a module. The intercept is registered at the first compile, once every leaf
+// has loaded, so it stands in front of the negated-literal intercepts leaves register as they load (a negated
+// membership call is decided here, with its lifted operands, not by the membership leaf alone); a negated
+// explicit body or group is handed on to its own evaluator.
 afterStages(({ modules, query }) => {
+  if (!intercepting) {
+    intercepting = true;
+    intercept('literal', 'Not', (literal, env, next) => (literal.kind === 'Expr' ? evalNot(literal, env) : next()));
+  }
   for (const { imports, rules } of modules) {
     if (!(imports ?? []).some((entry) => KEYWORD_IMPORTS.has(pathOf(entry)))) continue;
     walk(rules, (node) => {
@@ -65,7 +74,7 @@ function withOutside(env, outside) {
  * expression under which the rest has no solution, with what that bound; where the module imports the keyword,
  * `env` once when no evaluation of it all has a solution.
  */
-function* evalNot(literal, env) {
+export function* evalNot(literal, env) {
   const { term, lifts } = liftedOf(literal);
   const positive = { ...literal, term, negated: false };
   if (literal.liftedInside === true) {
@@ -75,5 +84,3 @@ function* evalNot(literal, env) {
   }
   for (const e of liftedEnvs(lifts, env)) if (!hasSolution(positive, e)) yield withOutside(env, e);
 }
-
-intercept('literal', 'Not', (literal, env, next) => (literal.kind === 'Expr' ? evalNot(literal, env) : next()));
