@@ -73,3 +73,13 @@ test('set operations compose over nested and scalar elements', () => {
   assert.deepEqual(value('({1, 2, 3} & {2, 3, 4}) | {5}'), [2, 3, 5]);
   assert.deepEqual(value('{1, 1, 2} | {2, 2, 3}'), [1, 2, 3]);
 });
+
+test('disjoint, identical and empty inner sets fold as OPA folds them', () => {
+  assert.deepEqual(value('{1, 2} & {3, 4}'), []);
+  assert.deepEqual(value('union({{1, 2}, {1, 2}})'), [1, 2]);
+  assert.deepEqual(value('intersection({{1, 2}, {1, 2}})'), [1, 2]);
+  assert.deepEqual(value('union({set(), set()})'), []);
+  assert.deepEqual(value('intersection({set(), {1}})'), []);
+  assert.deepEqual(value('{{"a": 1}, {"b": 2}} | {{"b": 2}, {"c": 3}}'),
+    [{ a: 1 }, { b: 2 }, { c: 3 }]);
+});
