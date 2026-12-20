@@ -1,57 +1,45 @@
-// L066-json-marshal-options: Go JSON string escaping, key order and indentation.
+// L066-json-marshal-options: json.marshal_with_options: prefix, indent, pretty (Go MarshalIndent).
+import { CODES, regoError } from '../core/errors.js';
+import { operandOf, operandTypeError } from '../core/operands.js';
 import { defineBuiltin } from '../core/registry.js';
-import { operandError, operandOf } from '../core/operands.js';
-import { compareStrings, isNumber, isObject, typeName } from '../core/value.js';
-import { textOf } from '../core/text.js';
-
-const name = 'json.marshal_with_options';
-
-function settings(opts) {
-  operandOf(name, 2, opts, 'object');
-  for (const [k, v] of opts) {
-    if (k === 'pretty') {
-      if (typeof v !== 'boolean') throw operandError(name, 2, 'key "pretty" failed cast to bool');
-    } else if (k === 'prefix' || k === 'indent') {
-      if (typeof v !== 'string') {
-        throw operandError(name, 2, `key "${k}" failed cast to string: operand 0 must be string but got ${typeName(v)}`);
-      }
-    } else throw operandError(name, 2, 'object contained unknown key ' + textOf(k));
+import { compareStrings, isArray, isBoolean, isObject, isSet, isString } from '../core/value.js';
+const HTML=new Set(['<','>','&','\u2028','\u2029']);
+function quote(s){let o='';for(const ch of JSON.stringify(s))o+=HTML.has(ch)?`\\u${ch.codePointAt(0).toString(16).padStart(4,'0')}`:ch;return o;}
+function encode(v,prefix,indent,depth){
+  const pad=indent===null?'':prefix+indent.repeat(depth), padIn=indent===null?'':prefix+indent.repeat(depth+1);
+  if(isArray(v)||isSet(v)){
+    const items=isSet(v)?v.values():v;
+    if(!items.length)return '[]';
+    if(indent===null)return `[${items.map(x=>encode(x,prefix,null,0)).join(',')}]`;
+    return `[\n${items.map(x=>padIn+encode(x,prefix,indent,depth+1)).join(',\n')}\n${pad}]`;
   }
-  const pretty = opts.get('pretty') ?? (opts.has('indent') || opts.has('prefix'));
-  return pretty ? { prefix: opts.get('prefix') ?? '', indent: opts.get('indent') ?? '\t' } : null;
-}
-
-function string(s) {
-  return JSON.stringify(s).replace(/[<>&\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
-}
-
-function entries(obj) {
-  const byName = new Map();
-  for (const [key, value] of obj) {
-    byName.set(typeof key === 'string' ? key : write(key, null, 0), value);
+  if(isObject(v)){
+    const named=v.entries().map(([k,x])=>[isString(k)?k:encode(k,prefix,null,0),x]);
+    named.sort((a,b)=>compareStrings(a[0],b[0]));
+    if(!named.length)return '{}';
+    if(indent===null)return `{${named.map(([k,x])=>`${quote(k)}:${encode(x,prefix,null,0)}`).join(',')}}`;
+    return `{\n${named.map(([k,x])=>`${padIn}${quote(k)}: ${encode(x,prefix,indent,depth+1)}`).join(',\n')}\n${pad}}`;
   }
-  return [...byName].sort(([a], [b]) => compareStrings(a, b));
+  if(isString(v))return quote(v);
+  if(v===null||isBoolean(v))return String(v);
+  return v.text;
 }
-
-function write(v, opts, depth) {
-  if (isNumber(v)) return v.text;
-  if (typeof v === 'string') return string(v);
-  if (v === null || typeof v === 'boolean') return String(v);
-  const object = isObject(v);
-  const [open, close] = object ? '{}' : '[]';
-  const child = item => write(item, opts, depth + 1);
-  const items = object
-    ? entries(v).map(([k, val]) => string(k) + (opts ? ': ' : ':') + child(val))
-    : [...v].map(child);
-  if (!opts || !items.length) return open + items.join(',') + close;
-  const line = '\n' + opts.prefix + opts.indent.repeat(depth);
-  const inner = line + opts.indent;
-  return open + inner + items.join(',' + inner) + line + close;
-}
-
-function marshal([value, options]) {
-  const opts = settings(options);
-  return (opts?.prefix ?? '') + write(value, opts, 0);
-}
-
-defineBuiltin(name, { fn: marshal });
+defineBuiltin('json.marshal_with_options',{fn:(args)=>{
+  const value=args[0];
+  const opts=operandOf('json.marshal_with_options',2,args[1],'object');
+  let prefix='',indent=null,pretty=false,hasIndent=false,hasPrefix=false;
+  for(const [k,val] of opts.entries()){
+    if(!isString(k)||!['prefix','indent','pretty'].includes(k))
+      throw regoError(CODES.evalType,`json.marshal_with_options: operand 2 must be object containing only {prefix, indent, pretty} but got object containing unknown key ${isString(k)?`"${k}"`:encode(k,'',null,0)}`);
+    if(k==='pretty'){ if(!isBoolean(val))throw operandTypeError('json.marshal_with_options',2,val,'boolean'); pretty=val; }
+    else { if(!isString(val))throw operandTypeError('json.marshal_with_options',2,val,'string'); if(k==='prefix'){prefix=val;hasPrefix=true;}else{indent=val;hasIndent=true;} }
+  }
+  // OPA: pretty false explicitly with prefix/indent -> compact (examples). Default: prefix/indent imply pretty with tab indent.
+  // Determine: if pretty key present false -> compact. If pretty true -> indent default tab.
+  let useIndent=null,usePrefix='';
+  const prettySet=opts.has('pretty');
+  if(prettySet&&!pretty){useIndent=null;}
+  else if(hasIndent||hasPrefix||pretty){useIndent=hasIndent?indent:'\t';usePrefix=prefix;}
+  if(useIndent===null)return encode(value,'',null,0);
+  return usePrefix+encode(value,usePrefix,useIndent,0);
+}});
