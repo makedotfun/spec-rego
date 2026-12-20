@@ -13,6 +13,7 @@
 // Collection terms are evaluated here, in the core, as the values they build are core values.
 
 import { InternalError } from './errors.js';
+import { ready } from './iteration.js';
 import { num } from './number.js';
 import { matchOf, nodeOf } from './registry.js';
 import { arrayOf, equal, isArray, isObject, isSet, objectOf, setOf } from './value.js';
@@ -86,8 +87,20 @@ function evaluateNode(term, env) {
   return evaluatorOf(term.kind)(term, env);
 }
 
+// A call's arguments under the envs their iterating refs bind first (core/iteration.js): OPA takes
+// every ref out of a term to an expression of its own, run before the term, so a variable a ref among
+// the arguments iterates over is bound for the whole call, left of the ref too — `some foo` then
+// `foo == input.foos[foo]` binds foo by the ref and compares it. A composite term does the same for
+// its elements (L014-collections); a call is the other place arguments stand side by side.
+function* evaluateCall(term, env) {
+  for (const e of ready(term.args, env, evaluate)) {
+    yield* intercepted('node', term.kind, evaluateNode, [term, e]);
+  }
+}
+
 /** The [value, env] pairs of `term` under `env`. */
 export function evaluate(term, env) {
+  if (term.kind === 'Call') return evaluateCall(term, env);
   return intercepted('node', term.kind, evaluateNode, [term, env]);
 }
 
@@ -227,9 +240,19 @@ function* evalWith(literal, env) {
   yield* apply(0, env.ctx, env);
 }
 
+// A plain call literal under the envs its arguments' iterating refs bind first, as evaluateCall does
+// for a call term: some call literals (`=`, `:=`, `in`) are answered by their own leaf's intercept
+// without the call ever being evaluated as a term.
+function* evalCallLiteral(literal, env) {
+  for (const e of ready(literal.term.args, env, evaluate)) {
+    yield* intercepted('literal', 'Expr', evalLiteralNode, [literal, e]);
+  }
+}
+
 /** The envs under which the body literal `literal` holds. */
 export function evalLiteral(literal, env) {
   const kind = literal.with.length > 0 ? 'With' : literal.negated ? 'Not' : literal.kind;
+  if (kind === 'Expr' && literal.term.kind === 'Call') return evalCallLiteral(literal, env);
   return intercepted('literal', kind, evalLiteralNode, [literal, env]);
 }
 
