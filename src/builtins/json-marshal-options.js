@@ -3,25 +3,38 @@
 // "prefix" and "indent" (strings) and "pretty" (boolean); any other key is an eval_type_error. Giving a prefix or
 // an indent turns pretty on unless "pretty" is explicitly false, which gives the compact encoding and ignores both.
 // Pretty defaults to a tab indent; each line after the first starts with the prefix then one indent per depth, and
-// the prefix also precedes the first line. Empty arrays and objects stay compact on one line.
+// the prefix also precedes the first line. Empty arrays and objects stay compact on one line. Strings are escaped
+// the way Go's encoding/json escapes them, and object keys that stringify to the same name collapse to one entry,
+// as they do in the map[string]any OPA marshals.
 
 import { operandError, operandOf, operandTypeError } from '../core/operands.js';
 import { defineBuiltin } from '../core/registry.js';
+import { textOf } from '../core/text.js';
 import { compareStrings, isArray, isObject, isSet, isString } from '../core/value.js';
 
 const NAME = 'json.marshal_with_options';
-const HTML_UNSAFE = new Set(['<', '>', '&', '\u2028', '\u2029']);
+const SHORT_ESCAPES = new Map([[34, '\\"'], [92, '\\\\'], [10, '\\n'], [13, '\\r'], [9, '\\t']]);
 
+// Go's encoding/json string quoting: only \n, \r and \t get short escapes (so U+0008 and U+000C become
+// \u0008 and \u000c, never \b or \f), <, >, &, U+2028 and U+2029 become \uXXXX, other controls \u00XX,
+// and a lone surrogate becomes the replacement character.
 function quote(s) {
-  let out = '';
-  for (const ch of JSON.stringify(s)) {
-    out += HTML_UNSAFE.has(ch) ? `\\u${ch.codePointAt(0).toString(16).padStart(4, '0')}` : ch;
+  let out = '"';
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    if (SHORT_ESCAPES.has(cp)) out += SHORT_ESCAPES.get(cp);
+    else if (cp < 0x20 || cp === 0x3c || cp === 0x3e || cp === 0x26 || cp === 0x2028 || cp === 0x2029) {
+      out += `\\u${cp.toString(16).padStart(4, '0')}`;
+    } else if (cp >= 0xd800 && cp <= 0xdfff) out += '\ufffd';
+    else out += ch;
   }
-  return out;
+  return `${out}"`;
 }
 
 function entriesOf(v) {
-  const named = v.entries().map(([k, x]) => [isString(k) ? k : encode(k, null, 0), x]);
+  const byName = new Map();
+  for (const [k, x] of v.entries()) byName.set(isString(k) ? k : encode(k, null, 0), x);
+  const named = [...byName.entries()];
   named.sort((a, b) => compareStrings(a[0], b[0]));
   return named;
 }
@@ -60,7 +73,7 @@ function parseOptions(options) {
       if (x !== true && x !== false) throw operandTypeError(NAME, 2, x, 'boolean');
       parsed.pretty = x;
     } else {
-      throw operandError(NAME, 2, `object contained unknown key ${JSON.stringify(isString(k) ? k : encode(k, null, 0))}`);
+      throw operandError(NAME, 2, `object contained unknown key ${textOf(k)}`);
     }
   }
   return parsed;
@@ -74,4 +87,3 @@ defineBuiltin(NAME, {
     return on ? prefix + encode(x, { prefix, indent }, 0) : encode(x, null, 0);
   },
 });
-
