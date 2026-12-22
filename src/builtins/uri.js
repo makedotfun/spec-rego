@@ -1,11 +1,14 @@
-// L072-uri: uri.parse, uri.is_valid (Go's net/url). Its row is in DESIGN.md "Leaves". The seed's stub: everything it
-// registers throws this leaf's not-implemented RegoError; the leaf's pull request replaces it whole.
-
-import { notImplemented } from '../core/errors.js';
+// L072-uri: uri.parse, uri.is_valid (Go's net/url, as OPA v1.23.0 exposes it).
+import { builtinError, operandOf } from '../core/operands.js';
 import { defineBuiltin } from '../core/registry.js';
-
-const LEAF = 'L072-uri';
-const stub = () => notImplemented(LEAF);
-
-defineBuiltin('uri.parse', { fn: stub });
-defineBuiltin('uri.is_valid', { fn: stub });
+import { objectOf } from '../core/value.js';
+const isAlpha = (c) => /[A-Za-z]/.test(c);
+const isSchemeChar = (c) => /[A-Za-z0-9+.-]/.test(c);
+const isHex = (c) => /[0-9A-Fa-f]/.test(c);
+function escapePath(p) { let out=''; for (const ch of p) { if (/[A-Za-z0-9\-._~!$&'()*+,;=:@/]/.test(ch)) out+=ch; else for (const b of new TextEncoder().encode(ch)) out+='%'+b.toString(16).toUpperCase().padStart(2,'0'); } return out; }
+function unescapePath(s, rawUrl) { const bytes=[]; for (let i=0;i<s.length;i+=1){ if(s[i]==='%'){ const h=s.slice(i+1,i+3); if(h.length<2||!isHex(h[0])||!isHex(h[1])) throw new Error(`parse "${rawUrl}": invalid URL escape "%${h}"`); bytes.push(parseInt(h,16)); i+=2; } else { for(const b of new TextEncoder().encode(s[i])) bytes.push(b); } } return new TextDecoder('utf-8').decode(new Uint8Array(bytes)); }
+function parseGoUrl(raw){ if(/[\x00-\x1f\x7f]/.test(raw)) throw new Error(`parse "${raw}": net/url: invalid control character in URL`); let rest=raw; let fragment=''; const hash=rest.indexOf('#'); if(hash>=0){ fragment=unescapePath(rest.slice(hash+1),raw); rest=rest.slice(0,hash);} let scheme=''; for(let i=0;i<rest.length;i+=1){ const c=rest[i]; if(isAlpha(c)) continue; if(isSchemeChar(c)&&i>0) continue; if(c===':'&&i>0){ scheme=rest.slice(0,i).toLowerCase(); rest=rest.slice(i+1);} break;} let rawQuery=''; const q=rest.indexOf('?'); if(q>=0){ rawQuery=rest.slice(q+1); rest=rest.slice(0,q);} if(scheme&&!rest.startsWith('/')) return {scheme,hostname:'',port:'',path:'',rawQuery,fragment}; let hostname=''; let port=''; if(rest.startsWith('//')){ rest=rest.slice(2); const slash=rest.indexOf('/'); let authority=slash>=0?rest.slice(0,slash):rest; rest=slash>=0?rest.slice(slash):''; const at=authority.lastIndexOf('@'); if(at>=0){ const userinfo=authority.slice(0,at); if(!/^(?:[A-Za-z0-9\-._~!$&'()*+,;=:]|%[0-9A-Fa-f]{2})*$/.test(userinfo)) throw new Error(`parse "${raw}": net/url: invalid userinfo`); authority=authority.slice(at+1);} if(authority.startsWith('[')){ const close=authority.indexOf(']'); if(close<0) throw new Error(`parse "${raw}": missing ']' in host`); hostname=authority.slice(1,close); const tail=authority.slice(close+1); if(tail.startsWith(':')) port=tail.slice(1); else if(tail!=='') throw new Error(`parse "${raw}": invalid port "${tail}" after host`);} else { const colon=authority.lastIndexOf(':'); if(colon>=0){ hostname=authority.slice(0,colon); port=authority.slice(colon+1);} else hostname=authority; hostname=unescapePath(hostname,raw); if(/%[0-9A-Fa-f]{2}/.test(authority.slice(0,colon>=0?colon:undefined))){ const m=authority.match(/%[0-9A-Fa-f]{2}/); const byte=parseInt(m[0].slice(1),16); if(byte<0x80) throw new Error(`parse "${raw}": invalid URL escape "${m[0]}"`); } } if(port!==''&&!/^[0-9]*$/.test(port)) throw new Error(`parse "${raw}": invalid port ":${port}" after host`); } const path=unescapePath(rest,raw); return {scheme,hostname,port,path,escapedPath:rest,rawQuery,fragment}; }
+function uriParse([rawArg]){ const raw=operandOf('uri.parse',1,rawArg,'string'); let u; try{u=parseGoUrl(raw);}catch(e){throw builtinError('uri.parse',e.message);} const pairs=[]; if(u.scheme)pairs.push(['scheme',u.scheme]); if(u.hostname)pairs.push(['hostname',u.hostname]); if(u.port)pairs.push(['port',u.port]); if(u.path){ pairs.push(['path',u.path]); const def=escapePath(u.path); const orig=u.escapedPath||def; const keepOrig=orig!==def&&[...orig.matchAll(/%([0-9A-Fa-f]{2})/g)].every((m)=>{const c=String.fromCharCode(parseInt(m[1],16)); return c==='/'||!/[A-Za-z0-9\-._~!$&'()*+,;=:@/]/.test(c);}); pairs.push(['raw_path',keepOrig?orig:def]); } if(u.rawQuery)pairs.push(['raw_query',u.rawQuery]); if(u.fragment)pairs.push(['fragment',u.fragment]); return objectOf(pairs); }
+function uriIsValid([rawArg]){ const raw=operandOf('uri.is_valid',1,rawArg,'string'); try{return parseGoUrl(raw).scheme!=='';}catch{return false;} }
+defineBuiltin('uri.parse',{fn:uriParse});
+defineBuiltin('uri.is_valid',{fn:uriIsValid});
