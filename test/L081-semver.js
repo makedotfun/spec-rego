@@ -44,6 +44,12 @@ test('is_valid rejects everything else, including non-strings', () => {
   is('semver.is_valid("")', 'false');
   is('semver.is_valid(1)', 'false');
   is('semver.is_valid(null)', 'false');
+  // OPA stores the core numbers as Go int64.
+  is('semver.is_valid("9223372036854775807.0.0")', 'true');
+  is('semver.is_valid("9223372036854775808.0.0")', 'false');
+  is('semver.is_valid("1.9223372036854775808.0")', 'false');
+  is('semver.is_valid("1.0.9223372036854775808")', 'false');
+  is('semver.is_valid("1.2.3-9223372036854775808")', 'true');
 });
 
 test('compare orders by the three numbers, then pre-release', () => {
