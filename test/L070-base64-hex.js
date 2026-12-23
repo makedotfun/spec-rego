@@ -54,6 +54,8 @@ test('refusals are undefined, and Go errors when strict', () => {
     ['hex.decode("fghijkl")', "hex.decode: encoding/hex: invalid byte: U+0067 'g'"],
     ['hex.decode("abc")', 'hex.decode: encoding/hex: odd length hex string'],
     ['hex.decode("abg")', "hex.decode: encoding/hex: invalid byte: U+0067 'g'"],
+    ['hex.decode("\'\'")', "hex.decode: encoding/hex: invalid byte: U+0027 '''"],
+    ['hex.decode("\\\\\\\\")', "hex.decode: encoding/hex: invalid byte: U+005C '\\'"],
   ];
   for (const [expr, message] of cases) {
     const e = strictError(expr);

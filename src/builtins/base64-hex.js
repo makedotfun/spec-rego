@@ -181,13 +181,13 @@ const hexValue = (b) => (b >= 0x30 && b <= 0x39 ? b - 0x30
   : b >= 0x61 && b <= 0x66 ? b - 0x57
     : b >= 0x41 && b <= 0x46 ? b - 0x37 : -1);
 
-// Go's %#U of a byte: `U+0067 'g'` when printable, the bare `U+000A` when not.
+// Go's %#U of a byte: `U+0067 'g'` when printable, the bare `U+000A` when not. The character stands
+// raw between the quotes, unescaped: a quote reads `U+0027 '''` and a backslash `U+005C '\'`.
 function byteName(b) {
   const head = `U+${b.toString(16).toUpperCase().padStart(4, '0')}`;
   const ch = String.fromCodePoint(b);
   if (b !== 0x20 && !/^[\p{L}\p{M}\p{N}\p{P}\p{S}]$/u.test(ch)) return head;
-  const shown = ch === "'" || ch === '\\' ? `\\${ch}` : ch;
-  return `${head} '${shown}'`;
+  return `${head} '${ch}'`;
 }
 
 // Go's hex.DecodeString of `text`'s bytes: {bytes} or {error} in Go's words.
