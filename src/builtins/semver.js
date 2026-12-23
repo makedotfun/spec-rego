@@ -6,7 +6,10 @@
 // empty, a purely numeric one with no leading zero), then optional build
 // metadata of dot-separated identifiers (none empty, leading zeros allowed).
 // Anything else -- a missing part, a "v" prefix, an empty section, a stray
-// character -- is not a version.
+// character -- is not a version. OPA stores the three numbers as Go int64
+// (internal/semver Version), so a core number above 9223372036854775807
+// fails to parse there and is not a version either; pre-release identifiers
+// stay strings, so a huge numeric one is still valid.
 //
 // semver.is_valid takes any value (its catalogue declaration is
 // (any) => boolean): a non-string, or a string that is not a version, is
@@ -55,7 +58,12 @@ function parse(text) {
     rest = rest.slice(0, dash);
   }
   const core = CORE.exec(rest);
-  return core === null ? null : { core: [core[1], core[2], core[3]], pre };
+  if (core === null) return null;
+  const parts = [core[1], core[2], core[3]];
+  // Go int64 range, as OPA's parser enforces: longer than 19 digits, or
+  // 19 digits past the maximum, does not parse.
+  if (parts.some((part) => compareDigits(part, '9223372036854775807') > 0)) return null;
+  return { core: parts, pre };
 }
 
 /** Two digit strings with no leading zero, compared as numbers of any size. */
