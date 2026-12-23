@@ -44,6 +44,25 @@ test('decode refuses a bad escape with Go\'s message', () => {
     ['eval_builtin_error', 'urlquery.decode: invalid URL escape "%2G"']);
 });
 
+test('a bad escape is quoted over its three bytes, not three characters', () => {
+  // Go's EscapeError is s[i:i+3] in bytes: a multi-byte character after the '%' is cut at the
+  // third byte, its orphaned bytes written \\xNN by strconv.Quote.
+  assert.deepEqual(refused('urlquery.decode("%éx")'),
+    ['eval_builtin_error', 'urlquery.decode: invalid URL escape "%é"']);
+  assert.deepEqual(refused('urlquery.decode("%aé")'),
+    ['eval_builtin_error', 'urlquery.decode: invalid URL escape "%a\\xc3"']);
+  assert.deepEqual(refused('urlquery.decode("%漢")'),
+    ['eval_builtin_error', 'urlquery.decode: invalid URL escape "%\\xe6\\xbc"']);
+  assert.deepEqual(refused('urlquery.decode("%😀")'),
+    ['eval_builtin_error', 'urlquery.decode: invalid URL escape "%\\xf0\\x9f"']);
+  assert.deepEqual(refused('urlquery.decode("%\\u00adx")'),
+    ['eval_builtin_error', 'urlquery.decode: invalid URL escape "%\\u00ad"']);
+  assert.deepEqual(refused('urlquery.decode_object("%éx=1")'),
+    ['eval_builtin_error', 'urlquery.decode_object: invalid URL escape "%é"']);
+  assert.deepEqual(refused('urlquery.decode_object("a=%漢")'),
+    ['eval_builtin_error', 'urlquery.decode_object: invalid URL escape "%\\xe6\\xbc"']);
+});
+
 test('encode_object sorts keys, gathers array and set values, drops empty ones', () => {
   assert.equal(value('urlquery.encode_object({"b": "2", "a": ["1", "0"], "c": {"x", "y"}})'),
     'a=1&a=0&b=2&c=x&c=y');
@@ -58,6 +77,18 @@ test('encode_object refuses a value of the wrong shape at run time', () => {
     ['eval_type_error', 'urlquery.encode_object: operand 1 values must be string, array[string], or set[string]']);
   assert.deepEqual(refused('urlquery.encode_object(input)', { input: '{"a": [1]}' }),
     ['eval_type_error', 'urlquery.encode_object: operand 1 values must be string, array[string], or set[string]']);
+});
+
+test('encode_object writes a non-string key as its JSON text, collisions later-wins', () => {
+  // The object goes through ast.JSON first: 1 and "1" land on one key and the later in
+  // compare() order stands alone (and the dropped entry's value is never checked).
+  const via = (pairs) => JSON.parse(rego({
+    query: `o := {k: v | some pair in ${pairs}; k := pair[0]; v := pair[1]}; x := urlquery.encode_object(o)`,
+    strict: true,
+  }))[0].bindings.x;
+  assert.equal(via('[[1, "a"], ["1", "b"]]'), '1=b');
+  assert.equal(via('[[true, "c"], ["true", "d"], [[1, 2], "e"], [{"a": 1}, "f"], [{1, 2}, "g"], [null, "h"]]'),
+    '%5B1%2C2%5D=g&null=h&true=d&%7B%22a%22%3A1%7D=f');
 });
 
 test('decode_object gathers values in the order met', () => {

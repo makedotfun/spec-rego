@@ -2,12 +2,17 @@
 // net/url as OPA's topdown urlquery builtins call it. encode is url.QueryEscape: the unreserved bytes
 // A-Za-z0-9 and -_.~ stand, a space is '+', every other byte of the string's UTF-8 is %XX with uppercase
 // hex. decode is url.QueryUnescape: '+' is a space, %XX is a byte, and a '%' with no two hex digits after
-// it is OPA's eval_builtin_error `invalid URL escape "%zz"`, the escape quoted as Go quotes it. The bytes
+// it is OPA's eval_builtin_error `invalid URL escape "%zz"`: Go's EscapeError holds the three bytes
+// from the '%' (fewer at the string's end) and quotes them with strconv.Quote, so a multi-byte
+// character after the '%' is cut at the third byte and its orphaned bytes are written \xNN. The bytes
 // a decode answers are read back as UTF-8 the way Go reads a string: each byte that starts no well-formed
 // sequence (an overlong form, a surrogate half, a truncated tail) is one U+FFFD. encode_object builds a
 // url.Values — a string value one pair, an array's or set's elements one pair each in the value's own
-// order (a set's in compare() order), an empty array or set no pair at all, a key that is not a string
-// written as its Rego text — and answers Values.Encode: keys in byte order, each key and value escaped.
+// order (a set's in compare() order), an empty array or set no pair at all — and answers Values.Encode:
+// keys in byte order, each key and value escaped. The object first goes through OPA's ast.JSON: a key
+// that is not a string is written as its compact Go JSON text (HTML escapes and all, a set an array),
+// and of two keys landing on one text the later in compare() order stands alone, the earlier entry
+// dropped whole, its value never checked.
 // A value of any other shape is OPA's eval_type_error `operand 1 values must be string, array[string], or
 // set[string]`. decode_object is url.ParseQuery: pairs split on '&', key and value on the first '='
 // (no '=' an empty value, an empty pair skipped), both sides unescaped, a key's values gathered in the
@@ -16,8 +21,7 @@
 
 import { builtinError, operandError, operandOf } from '../core/operands.js';
 import { defineBuiltin } from '../core/registry.js';
-import { quote, textOf } from '../core/text.js';
-import { arrayOf, isArray, isSet, isString, objectOf } from '../core/value.js';
+import { arrayOf, compareStrings, isArray, isObject, isSet, isString, objectOf } from '../core/value.js';
 
 const HEX = '0123456789ABCDEF';
 const REPLACEMENT = String.fromCodePoint(0xfffd);
@@ -92,6 +96,39 @@ function queryEscape(s) {
   return out;
 }
 
+const SHORT_ESCAPES = { 7: '\\a', 8: '\\b', 9: '\\t', 10: '\\n', 11: '\\v', 12: '\\f', 13: '\\r', 34: '\\"', 92: '\\\\' };
+const PRINTABLE = /^[\p{L}\p{M}\p{N}\p{P}\p{S}]$/u;
+const lowerHex = (n, width) => n.toString(16).padStart(width, '0');
+
+// strconv.Quote of a Go string given as its bytes: a well-formed sequence is its rune, written as
+// itself when printable and as \uNNNN when not; a byte that starts no well-formed sequence (one
+// orphaned by the three-byte cut of an invalid escape) is \xNN; ASCII controls take the short
+// escapes or \xNN, as core/text.js quote() writes a whole string.
+function quoteBytes(bytes) {
+  let out = '"';
+  let i = 0;
+  while (i < bytes.length) {
+    const b = bytes[i];
+    if (b < 0x80) {
+      if (SHORT_ESCAPES[b] !== undefined) out += SHORT_ESCAPES[b];
+      else if (b >= 0x20 && b < 0x7f) out += String.fromCodePoint(b);
+      else out += `\\x${lowerHex(b, 2)}`;
+      i += 1;
+      continue;
+    }
+    const [cp, size] = utf8Sequence(bytes, i);
+    if (cp < 0) {
+      out += `\\x${lowerHex(b, 2)}`;
+      i += 1;
+      continue;
+    }
+    const ch = String.fromCodePoint(cp);
+    out += PRINTABLE.test(ch) ? ch : cp > 0xffff ? `\\U${lowerHex(cp, 8)}` : `\\u${lowerHex(cp, 4)}`;
+    i += size;
+  }
+  return `${out}"`;
+}
+
 const hexValue = (ch) => {
   const c = ch.codePointAt(0);
   if (c >= 0x30 && c <= 0x39) return c - 0x30;
@@ -111,7 +148,10 @@ function queryUnescape(name, s) {
     else {
       const hi = i + 1 < s.length ? hexValue(s[i + 1]) : -1;
       const lo = i + 2 < s.length ? hexValue(s[i + 2]) : -1;
-      if (hi < 0 || lo < 0) throw builtinError(name, `invalid URL escape ${quote(s.slice(i, i + 3))}`);
+      if (hi < 0 || lo < 0) {
+        // Go's EscapeError is s[i:i+3] in bytes, not characters.
+        throw builtinError(name, `invalid URL escape ${quoteBytes(utf8Bytes(s.slice(i)).slice(0, 3))}`);
+      }
       bytes.push((hi << 4) | lo);
       i += 2;
     }
@@ -151,18 +191,38 @@ function valueStrings(value) {
   return items;
 }
 
+// A string as Go's encoding/json writes it, HTML-safe escapes included (json.Marshal's default):
+// JSON.stringify's text with <, >, &, U+2028 and U+2029 then written as \\uXXXX.
+const jsonQuote = (s) => JSON.stringify(s).replace(/[<>&\u2028\u2029]/g,
+  (ch) => `\\u${lowerHex(ch.codePointAt(0), 4)}`);
+
+// The compact Go JSON text of a value, as ast.JSON plus json.Marshal write a non-string key: a set
+// is an array in compare() order, an object's keys are their own JSON texts (a string key itself),
+// sorted, of two landing on one text the later in compare() order standing, a number its own text.
+function jsonText(v) {
+  if (isString(v)) return jsonQuote(v);
+  if (isArray(v) || isSet(v)) return `[${(isSet(v) ? v.values() : v).map(jsonText).join(',')}]`;
+  if (isObject(v)) {
+    const byKey = new Map();
+    for (const [key, item] of v.entries()) byKey.set(isString(key) ? key : jsonText(key), item);
+    const pairs = [...byKey.entries()].sort((a, b) => compareStrings(a[0], b[0]));
+    return `{${pairs.map(([key, item]) => `${jsonQuote(key)}:${jsonText(item)}`).join(',')}}`;
+  }
+  if (v === null || v === true || v === false) return String(v);
+  return v.text;
+}
+
 function encodeObject([value]) {
   operandOf('urlquery.encode_object', 1, value, 'object');
-  const byKey = new Map();
-  for (const [key, item] of value.entries()) {
-    const text = isString(key) ? key : textOf(key);
-    const held = byKey.get(text) ?? [];
-    held.push(...valueStrings(item));
-    byKey.set(text, held);
-  }
+  // ast.JSON first: entries arrive in compare() order and a later key landing on an earlier one's
+  // text replaces it whole, so only the surviving values are checked below.
+  const surviving = new Map();
+  for (const [key, item] of value.entries()) surviving.set(isString(key) ? key : jsonText(key), item);
   const pairs = [];
-  for (const key of [...byKey.keys()].sort(compareKeys)) {
-    for (const item of byKey.get(key)) pairs.push(`${queryEscape(key)}=${queryEscape(item)}`);
+  for (const key of [...surviving.keys()].sort(compareKeys)) {
+    for (const item of valueStrings(surviving.get(key))) {
+      pairs.push(`${queryEscape(key)}=${queryEscape(item)}`);
+    }
   }
   return pairs.join('&');
 }
