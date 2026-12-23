@@ -2,12 +2,14 @@
 // .decode (UTF-8 bytes in strings). Its row is in DESIGN.md "Leaves".
 //
 // OPA's are Go's encoding/base64 and encoding/hex over the string's UTF-8 bytes: base64 is StdEncoding,
-// base64url.encode is URLEncoding, .encode_no_pad is RawURLEncoding, and .decode tries URLEncoding then
-// RawURLEncoding, so padded and unpadded text both read. A decoder skips \r and \n and nothing else; bad data
-// is Go's `illegal base64 data at input byte <n>`, n the byte offset in the operand where decoding failed (an
-// incomplete final quantum fails at its first byte). base64.is_valid is false at once when the byte length is
-// no multiple of four, else whether StdEncoding decodes it. Decoded bytes read back as text the Go way: each
-// byte that starts no well-formed UTF-8 sequence is one U+FFFD (DESIGN.md "Values": a string is well-formed).
+// base64url.encode is URLEncoding and .encode_no_pad is RawURLEncoding. base64url.decode is OPA's own: text
+// not ending in '=' is padded by its byte length modulo four (2: '==', 3: '=', 1: an `illegal base64url
+// string: <text>` error), then URLEncoding decodes it. A decoder skips \r and \n and nothing else; bad data
+// is Go's `illegal base64 data at input byte <n>` with Go decodeQuantum's offsets (an incomplete final
+// quantum fails at len-j, a lone '=' after two symbols at the end or just before the byte that is no second
+// '='). base64.is_valid is whether StdEncoding decodes the operand, and false for a non-string operand.
+// Decoded bytes read back as text the Go way: each byte
+// that starts no well-formed UTF-8 sequence is one U+FFFD (DESIGN.md "Values": a string is well-formed).
 
 import { builtinError, operandOf } from '../core/operands.js';
 import { defineBuiltin } from '../core/registry.js';
@@ -71,44 +73,72 @@ function quantumBytes(v) {
   return out;
 }
 
-// The bytes of base64 `text` over `alphabet` (padded form when `pad`), or {error: <byte offset>} as Go's decoder
-// reports it: \r and \n are skipped, an unknown byte fails at itself, padding only closes the last quantum, and
-// a final quantum short of its form (or a lone symbol, unpadded) fails at its first byte.
-function decode64(text, alphabet, pad) {
+// The bytes of padded base64 `text` over `alphabet`, or {error: <byte offset>}, following Go's decodeQuantum
+// quantum by quantum: \r and \n are skipped anywhere, an unknown byte or a misplaced '=' fails at itself, a
+// two-symbol quantum's first '=' wants a second (missing at the end fails at len(src), another byte there
+// fails just before it), trailing data after the closing padding fails at its first byte, and an incomplete
+// final quantum fails at len(src) - its symbol count.
+// `si` in `src` past any \r and \n.
+function skipNewlines(src, si) {
+  let i = si;
+  while (i < src.length && (src[i] === 0x0d || src[i] === 0x0a)) i += 1;
+  return i;
+}
+
+function decode64(text, alphabet) {
   const src = utf8Of(text);
   const value = new Map([...alphabet].map((ch, i) => [ch.charCodeAt(0), i]));
   const out = [];
-  let quantum = [];
-  let start = 0;
-  let closed = false;
-  for (let i = 0; i < src.length; i += 1) {
-    const byte = src[i];
-    if (byte === 0x0d || byte === 0x0a) continue;
-    if (closed) return { error: i };
-    if (quantum.length === 0) start = i;
-    if (byte === 0x3d && pad) {
-      if (quantum.length < 2) return { error: i };
-      if (quantum.length === 2) {
-        const skip = src.slice(i + 1).findIndex((b) => b !== 0x0d && b !== 0x0a);
-        if (skip < 0 || src[i + 1 + skip] !== 0x3d) return { error: start };
-        i += skip + 1;
+  let si = 0;
+  for (;;) {
+    const quantum = [];
+    let closed = false;
+    for (let j = 0; j < 4; j += 1) {
+      if (si === src.length) {
+        if (j === 0) return { bytes: out };
+        return { error: si - j };
       }
-      out.push(...quantumBytes(quantum));
-      quantum = [];
-      closed = true;
-    } else if (value.has(byte)) {
-      quantum.push(value.get(byte));
-      if (quantum.length === 4) {
+      const byte = src[si];
+      si += 1;
+      if (value.has(byte)) {
+        quantum.push(value.get(byte));
+      } else if (byte === 0x0d || byte === 0x0a) {
+        j -= 1;
+      } else if (byte !== 0x3d || j < 2) {
+        return { error: si - 1 };
+      } else {
+        if (j === 2) {
+          si = skipNewlines(src, si);
+          if (si === src.length) return { error: src.length };
+          if (src[si] !== 0x3d) return { error: si - 1 };
+          si += 1;
+        }
+        si = skipNewlines(src, si);
         out.push(...quantumBytes(quantum));
-        quantum = [];
+        if (si < src.length) return { error: si };
+        closed = true;
+        break;
       }
-    } else {
-      return { error: i };
     }
+    if (closed) return { bytes: out };
+    out.push(...quantumBytes(quantum));
   }
-  if (quantum.length === 0) return { bytes: out };
-  if (!pad && quantum.length > 1) return { bytes: [...out, ...quantumBytes(quantum)] };
-  return { error: start };
+}
+
+// OPA's base64url decoding of `text`: {bytes}, or {message} for its builtin error. Text not ending in '=' is
+// padded by byte length modulo four first, so a trailing newline (or any length 1 mod 4) is its own error and
+// newlines inside unpadded text make the padded form short.
+function decodeUrl(text) {
+  let s = text;
+  if (!s.endsWith('=')) {
+    const rest = utf8Of(s).length % 4;
+    if (rest === 1) return { message: `illegal base64url string: ${text}` };
+    if (rest === 2) s += '==';
+    if (rest === 3) s += '=';
+  }
+  const decoded = decode64(s, URL);
+  if (decoded.bytes === undefined) return { message: `illegal base64 data at input byte ${decoded.error}` };
+  return decoded;
 }
 
 const illegal = (name, offset) => builtinError(name, `illegal base64 data at input byte ${offset}`);
@@ -118,27 +148,22 @@ const operand = (name, args) => operandOf(name, 1, args[0], 'string');
 
 /** The bytes of the base64url `text`, padded or not, or null. */
 export function base64UrlDecode(text) {
-  const padded = decode64(text, URL, true);
-  if (padded.bytes !== undefined) return Uint8Array.from(padded.bytes);
-  const raw = decode64(text, URL, false);
-  return raw.bytes === undefined ? null : Uint8Array.from(raw.bytes);
+  const decoded = decodeUrl(text);
+  return decoded.bytes === undefined ? null : Uint8Array.from(decoded.bytes);
 }
 
 defineBuiltin('base64.encode', { fn: (args) => encode64(utf8Of(operand('base64.encode', args)), STD, true) });
 
 defineBuiltin('base64.decode', {
   fn: (args) => {
-    const decoded = decode64(operand('base64.decode', args), STD, true);
+    const decoded = decode64(operand('base64.decode', args), STD);
     if (decoded.bytes === undefined) throw illegal('base64.decode', decoded.error);
     return textOfBytes(decoded.bytes);
   },
 });
 
 defineBuiltin('base64.is_valid', {
-  fn: (args) => {
-    const text = operand('base64.is_valid', args);
-    return utf8Of(text).length % 4 === 0 && decode64(text, STD, true).bytes !== undefined;
-  },
+  fn: (args) => typeof args[0] === 'string' && decode64(args[0], STD).bytes !== undefined,
 });
 
 defineBuiltin('base64url.encode', { fn: (args) => encode64(utf8Of(operand('base64url.encode', args)), URL, true) });
@@ -149,12 +174,9 @@ defineBuiltin('base64url.encode_no_pad', {
 
 defineBuiltin('base64url.decode', {
   fn: (args) => {
-    const text = operand('base64url.decode', args);
-    const padded = decode64(text, URL, true);
-    if (padded.bytes !== undefined) return textOfBytes(padded.bytes);
-    const raw = decode64(text, URL, false);
-    if (raw.bytes === undefined) throw illegal('base64url.decode', raw.error);
-    return textOfBytes(raw.bytes);
+    const decoded = decodeUrl(operand('base64url.decode', args));
+    if (decoded.bytes === undefined) throw builtinError('base64url.decode', decoded.message);
+    return textOfBytes(decoded.bytes);
   },
 });
 
@@ -170,10 +192,11 @@ function hexValue(byte) {
   return -1;
 }
 
-// Go's `invalid byte: %#U` for a byte: its U+ form, with the character quoted when it is printable ASCII.
+// Go's `invalid byte: %#U` for a byte: its U+ form, with the character quoted when Go prints it (printable
+// ASCII, or a Latin-1 letter or symbol: 0xa1 and up but the soft hyphen 0xad).
 function invalidByte(byte) {
   const form = `U+${byte.toString(16).toUpperCase().padStart(4, '0')}`;
-  if (byte < 0x20 || byte > 0x7e) return form;
+  if (!((byte >= 0x20 && byte <= 0x7e) || (byte >= 0xa1 && byte !== 0xad))) return form;
   const ch = String.fromCharCode(byte);
   return `${form} '${ch === "'" || ch === '\\' ? `\\${ch}` : ch}'`;
 }
@@ -188,7 +211,13 @@ defineBuiltin('hex.decode', {
       if (bad >= 0) throw builtinError('hex.decode', `encoding/hex: invalid byte: ${invalidByte(bad)}`);
       out.push((hi << 4) | lo);
     }
-    if (src.length % 2 === 1) throw builtinError('hex.decode', 'encoding/hex: odd length hex string');
+    if (src.length % 2 === 1) {
+      const last = src[src.length - 1];
+      if (hexValue(last) < 0) {
+        throw builtinError('hex.decode', `encoding/hex: invalid byte: ${invalidByte(last)}`);
+      }
+      throw builtinError('hex.decode', 'encoding/hex: odd length hex string');
+    }
     return textOfBytes(out);
   },
 });
