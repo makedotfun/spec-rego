@@ -74,4 +74,20 @@ test('compare names the invalid operand', () => {
     'semver.compare("1.02.3", "1.2.3")',
     'semver.compare: operand 1: string "1.02.3" is not a valid SemVer',
   );
+  fails(
+    'semver.compare("bad", "also-bad")',
+    'semver.compare: operand 1: string "bad" is not a valid SemVer',
+  );
+  fails(
+    'semver.compare("", "1.0.0")',
+    'semver.compare: operand 1: string "" is not a valid SemVer',
+  );
+});
+
+test('is_valid is total over non-strings and compare ignores build metadata', () => {
+  is('semver.is_valid(true)', 'false');
+  is('semver.is_valid([1, 2, 3])', 'false');
+  is('semver.is_valid({"a": 1})', 'false');
+  is('semver.compare("1.0.0-alpha+build", "1.0.0-alpha")', '0');
+  is('semver.compare("1.0.0-1", "1.0.0-alpha")', '-1');
 });
