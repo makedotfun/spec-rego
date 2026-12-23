@@ -92,8 +92,7 @@ function compareParsed(a, b) {
 }
 
 /** Operand `pos` of semver.compare as a parsed version, or OPA's builtin error naming it. */
-function versionOperand(pos, value) {
-  const text = operandOf('semver.compare', pos, value, 'string');
+function versionOperand(pos, text) {
   const parsed = parse(text);
   if (parsed === null) {
     throw builtinError('semver.compare', `operand ${pos}: string ${quote(text)} is not a valid SemVer`);
@@ -106,5 +105,13 @@ defineBuiltin('semver.is_valid', {
 });
 
 defineBuiltin('semver.compare', {
-  fn: ([a, b]) => num(BigInt(compareParsed(versionOperand(1, a), versionOperand(2, b)))),
+  // Both operand types are checked before either string is parsed, as OPA
+  // validates a builtin's declared argument types before running it: a
+  // non-string second operand is an eval_type_error even when the first
+  // string is not a version. Two invalid strings name operand 1 first.
+  fn: ([a, b]) => {
+    const left = operandOf('semver.compare', 1, a, 'string');
+    const right = operandOf('semver.compare', 2, b, 'string');
+    return num(BigInt(compareParsed(versionOperand(1, left), versionOperand(2, right))));
+  },
 });
