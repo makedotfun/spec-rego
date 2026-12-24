@@ -20,7 +20,13 @@
 // with a pre-release before the same version without, pre-release
 // identifiers compared left to right (numeric ones numerically and below
 // alphanumeric ones, alphanumeric ones in ASCII order, a shorter list
-// below a longer one it prefixes), and build metadata ignored.
+// below a longer one it prefixes), and build metadata ignored. One OPA
+// quirk, from its coreos/go-semver lineage: an identifier counts as
+// numeric for comparison only when it fits in a Go int64. A purely numeric
+// identifier above 9223372036854775807 is compared as alphanumeric --
+// ASCII order against everything, above every int64 numeric -- so
+// 1.0.0-9223372036854775808 precedes 1.0.0-10000000000000000000 in
+// neither direction by magnitude: '9' > '1' decides.
 
 import { num } from '../core/number.js';
 import { builtinError, operandOf } from '../core/operands.js';
@@ -31,6 +37,7 @@ import { isString } from '../core/value.js';
 const CORE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const IDENTIFIER = /^[0-9A-Za-z-]+$/;
 const NUMERIC = /^[0-9]+$/;
+const MAX_INT64 = '9223372036854775807';
 
 /** The identifiers of one dot-separated section, or null when any is empty or holds a stray character. */
 function identifiers(section) {
@@ -62,7 +69,7 @@ function parse(text) {
   const parts = [core[1], core[2], core[3]];
   // Go int64 range, as OPA's parser enforces: longer than 19 digits, or
   // 19 digits past the maximum, does not parse.
-  if (parts.some((part) => compareDigits(part, '9223372036854775807') > 0)) return null;
+  if (parts.some((part) => compareDigits(part, MAX_INT64) > 0)) return null;
   return { core: parts, pre };
 }
 
@@ -72,10 +79,15 @@ function compareDigits(a, b) {
   return a === b ? 0 : a < b ? -1 : 1;
 }
 
+/** Whether `id` is numeric for comparison: purely digits and within Go int64. */
+function isNumericForCompare(id) {
+  return NUMERIC.test(id) && compareDigits(id, MAX_INT64) <= 0;
+}
+
 /** Two pre-release identifiers: numeric below alphanumeric, each kind in its own order. */
 function compareIdentifier(a, b) {
-  const aNumeric = NUMERIC.test(a);
-  const bNumeric = NUMERIC.test(b);
+  const aNumeric = isNumericForCompare(a);
+  const bNumeric = isNumericForCompare(b);
   if (aNumeric && bNumeric) return compareDigits(a, b);
   if (aNumeric !== bNumeric) return aNumeric ? -1 : 1;
   return a === b ? 0 : a < b ? -1 : 1;
