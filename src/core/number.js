@@ -8,10 +8,19 @@ import { InternalError } from './errors.js';
 
 const NUMBER_TEXT = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
 
-/** A Rego number: `text` is its JSON number text. Construct with num(). */
+// Native float64 values in annotations can be non-finite, though JSON and Rego literals cannot.
+const native = Symbol('native float');
+
+/** A Rego number. Only the native conversion may carry Go's non-JSON float spellings. */
 export class RegoNumber {
-  constructor(text) {
-    if (!isNumberText(text)) throw new InternalError(`not a JSON number: ${String(text)}`);
+  static nonFinite(f) {
+    if (typeof f !== 'number' || Number.isFinite(f)) throw new InternalError('expected a non-finite float');
+    return new RegoNumber(Number.isNaN(f) ? 'NaN' : f < 0 ? '-Inf' : '+Inf', native);
+  }
+
+  constructor(text, source) {
+    if (source !== native && !isNumberText(text)) throw new InternalError(`not a JSON number: ${String(text)}`);
+    if (source === native) this[native] = true;
     this.text = text;
     Object.freeze(this);
   }
@@ -46,6 +55,7 @@ export function decimalOf(n) {
   const cached = decimals.get(n);
   if (cached !== undefined) return cached;
   const m = /^(-?)([0-9]+)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(n.text);
+  if (m === null) throw new InternalError('non-finite number has no decimal expansion');
   const frac = m[3] ?? '';
   const all = (m[2] + frac).replace(/^0+/, '');
   const significant = all.replace(/0+$/, '');
@@ -72,6 +82,10 @@ function compareMagnitude(a, b) {
 /** -1, 0 or 1 as the value of `a` is below, equal to or above the value of `b`, exactly. */
 export function compareNumbers(a, b) {
   if (a.text === b.text) return 0;
+  if (a[native] || b[native]) {
+    const rank = (x) => x.text === '-Inf' ? -1 : x.text === '+Inf' ? 1 : x.text === 'NaN' ? 2 : 0;
+    return Math.sign(rank(a) - rank(b));
+  }
   const x = decimalOf(a);
   const y = decimalOf(b);
   if (x.sign !== y.sign) return x.sign < y.sign ? -1 : 1;
@@ -81,6 +95,7 @@ export function compareNumbers(a, b) {
 
 /** The canonical key of `n`'s value: equal values, and only they, share it. */
 export function numberKey(n) {
+  if (n[native]) return n.text;
   const d = decimalOf(n);
   if (d.sign === 0) return '0';
   return `${d.sign < 0 ? '-' : ''}0.${d.digits}e${d.exp}`;
