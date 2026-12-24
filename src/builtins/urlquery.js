@@ -2,7 +2,7 @@
 import { builtinError, operandError, operandOf } from '../core/operands.js';
 import { defineBuiltin } from '../core/registry.js';
 import { quote, textOf } from '../core/text.js';
-import { arrayOf, compareStrings, isArray, isSet, isString, objectOf } from '../core/value.js';
+import { arrayOf, compareStrings, isArray, isObject, isSet, isString, objectOf } from '../core/value.js';
 
 const ENCODE = 'urlquery.encode';
 const DECODE = 'urlquery.decode';
@@ -77,10 +77,32 @@ function valuesOf(value) {
   return items;
 }
 
+// OPA converts non-string object keys to compact JSON, not Rego source text.
+function jsonString(value) {
+  return JSON.stringify(value).replace(/[<>&\u2028\u2029]/g, (ch) =>
+    '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
+}
+
+function jsonKey(value) {
+  if (isString(value)) return jsonString(value);
+  if (isArray(value) || isSet(value)) {
+    return '[' + (isSet(value) ? value.values() : value).map(jsonKey).join(',') + ']';
+  }
+  if (isObject(value)) {
+    const fields = new Map();
+    for (const [key, val] of value.entries()) {
+      fields.set(isString(key) ? key : jsonKey(key), val);
+    }
+    return '{' + [...fields.keys()].sort(compareStrings).map((key) =>
+      jsonString(key) + ':' + jsonKey(fields.get(key))).join(',') + '}';
+  }
+  return textOf(value);
+}
+
 function encodeObject([value]) {
   const entries = new Map();
   for (const [key, val] of operandOf(ENCODE_OBJECT, 1, value, 'object').entries()) {
-    entries.set(isString(key) ? key : textOf(key), val);
+    entries.set(isString(key) ? key : jsonKey(key), val);
   }
   return [...entries.keys()].sort(compareStrings).flatMap((key) => {
     const name = escapeQuery(key);
