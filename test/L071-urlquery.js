@@ -31,3 +31,10 @@ test('strict errors preserve the malformed escape and semicolon precedence', () 
   });
   assert.deepEqual(JSON.parse(rego({ query: 'urlquery.decode("%")' })), []);
 });
+
+test('encodes composite object keys as compact JSON', () => {
+  assert.equal(check('encode_object', '{[1, 2]: "x"}'), '%5B1%2C2%5D=x');
+  assert.equal(check('encode_object', '{{1, 2}: "x"}'), '%5B1%2C2%5D=x');
+  assert.equal(check('encode_object', '{{"a": 1}: "x"}'), '%7B%22a%22%3A1%7D=x');
+  assert.equal(check('encode_object', '{["<"]: "x"}'), '%5B%22%5Cu003c%22%5D=x');
+});
