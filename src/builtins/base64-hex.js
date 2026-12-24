@@ -14,7 +14,8 @@
 // take a string operand; a non-string is an eval_type_error. A decode failure is an eval_builtin_error in Go's
 // words: `illegal base64 data at input byte <n>`, the offset counting bytes of the (for base64url, padded-out)
 // input, or for hex `encoding/hex: invalid byte: U+0067 'g'` (the %#U form, the quoted character only when Go
-// prints it) and `encoding/hex: odd length hex string` -- an invalid final byte of an odd-length string is
+// prints it, and never backslash-escaped: a quote byte reads U+0027 ''', a backslash U+005C '\') and
+// `encoding/hex: odd length hex string` -- an invalid final byte of an odd-length string is
 // named before its length. hex.encode writes lowercase; hex.decode takes either case. Decoded bytes that are
 // not well-formed UTF-8 read back one U+FFFD per byte that starts no well-formed sequence (Go's
 // utf8.DecodeRune), as OPA's count and JSON output see them.
@@ -204,7 +205,11 @@ function hexValue(byte) {
   return -1;
 }
 
-/** Go's encoding/hex invalid-byte message for `byte`, its %#U form. */
+/**
+ * Go's encoding/hex invalid-byte message for `byte`, its %#U form. Go does
+ * not backslash-escape the quoted character: a quote byte reads
+ * U+0027 ''', a backslash U+005C '\', a double quote U+0022 '"'.
+ */
 function invalidHexByte(byte) {
   const code = `U+${byte.toString(16).toUpperCase().padStart(4, '0')}`;
   const printable = (byte >= 0x20 && byte < 0x7f) || (byte >= 0xa1 && byte !== 0xad);
