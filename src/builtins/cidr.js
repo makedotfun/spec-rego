@@ -182,6 +182,27 @@ function containsPrefix(a, b) {
     && agree(a.ip.bytes, b.ip.bytes, a.bits);
 }
 
+/**
+ * The prefix as written, without mapped normalisation: 16 masked bytes and
+ * the written bits for a colon-written prefix, else null. OPA's
+ * net.cidr_contains keeps both sides in written form when both are
+ * colon-written, so "::/0" contains "::ffff:10.0.0.0/104".
+ */
+function writtenPrefix(text) {
+  const slash = text.indexOf('/');
+  if (slash === -1 || !text.slice(0, slash).includes(':')) return null;
+  const address = parseIP(text.slice(0, slash));
+  const mask = text.slice(slash + 1);
+  if (address === null || !OCTET.test(mask)) return null;
+  let bits = 0;
+  for (const digit of mask) {
+    bits = bits * 10 + (digit.charCodeAt(0) - 48);
+    if (bits > 0xffffff) return null;
+  }
+  if (bits > 128) return null;
+  return { ip: { bytes: masked(address.bytes, bits) }, bits };
+}
+
 /** Whether prefixes `a` and `b` share any address. */
 function intersects(a, b) {
   return a.ip.bytes.length === b.ip.bytes.length
@@ -216,6 +237,11 @@ defineBuiltin('net.cidr_contains', {
         'net.cidr_contains',
         `not a valid textual representation of an IP address or CIDR: ${right}`,
       );
+    }
+    const writtenLeft = writtenPrefix(left);
+    const writtenRight = writtenPrefix(right);
+    if (writtenLeft !== null && writtenRight !== null) {
+      return containsPrefix(writtenLeft, writtenRight);
     }
     return containsPrefix(prefix, other);
   },
