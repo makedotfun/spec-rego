@@ -5,6 +5,7 @@
 // RegoError holding all it found, in OPA's order, and the stages after it never run, as OPA's compiler stops at the
 // first stage that fails.
 
+import { holdRefusal } from './begin.js';
 import { ruleOf, STAGES, stageOf } from './registry.js';
 import { takePackageRows } from './syntax.js';
 
@@ -56,10 +57,15 @@ export function compileSteps() {
   return [...STAGES.filter((name) => stageOf(name) !== undefined).map((name) => (program) => runStage(name, program)), ...finishers];
 }
 
-/** The program of the parsed `modules` (Module nodes, in the order given) and `query` (a body), compiled. */
+/**
+ * The program of the parsed `modules` (Module nodes, in the order given) and `query` (a body), compiled. A refusal OPA
+ * comes to only with or after its checks against the base document is thrown when the query begins (core/begin.js).
+ * The program takes the modules over and leaves `modules` empty: the checks that need the data read them from the
+ * program, in OPA's order, and none is made on the caller's list before them.
+ */
 export function compileProgram(modules, query) {
-  const program = { modules, query, tree: null };
-  placeModules(modules);
+  const program = { modules: modules.splice(0), query, tree: null };
+  placeModules(program.modules);
   for (const load of loaders) load(program);
   // A rule kind may need the parsed program readied before any stage judges it (the
   // complete leaf's ground non-string query segments); most register no such step.
@@ -67,6 +73,10 @@ export function compileProgram(modules, query) {
   if (complete !== null && typeof complete === 'object' && typeof complete.prepare === 'function') {
     complete.prepare(program);
   }
-  for (const step of compileSteps()) step(program);
+  try {
+    for (const step of compileSteps()) step(program);
+  } catch (error) {
+    if (!holdRefusal(program, error)) throw error;
+  }
   return program;
 }
