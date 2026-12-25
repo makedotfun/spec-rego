@@ -22,8 +22,6 @@
 
 import { builtinError, operandOf } from '../core/operands.js';
 import { defineBuiltin } from '../core/registry.js';
-import { STD, URL, decode, encode } from './base64-hex/base64.js';
-import { fromBytes, utf8Bytes } from './base64-hex/bytes.js';
 
 const STD = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
