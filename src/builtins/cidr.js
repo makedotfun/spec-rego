@@ -1,166 +1,258 @@
 // L082-cidr: net.cidr_is_valid, net.cidr_contains, net.cidr_intersects (Go's net.ParseCIDR and ParseIP). Its row is
 // in DESIGN.md "Leaves".
 //
-// Addresses are Go's net.IP byte arrays: parseIP gives netip.ParseAddr's 16 bytes (an IPv4 address in its IPv4-mapped
-// form; no zone), parseCIDR an {ip, net} pair whose net is an IPNet as ParseCIDR builds it (4 bytes of address and
-// mask for IPv4, 16 for IPv6, IPv4-mapped included) or null. IPNet's contains is Go's IPNet.Contains, and its covers
-// is net.cidr_contains's reading of a second operand (an address, else a network, else null), so later leaves share
-// it. As OPA's do, every string operand of these builtins is checked as operand 1.
+// Parsing is Go's, as OPA v1.23.0 gets it from net.ParseCIDR / net.ParseIP
+// (which are netip.ParseAddr underneath, with zones refused):
+//
+//   - IPv4 is four decimal octets, each 0-255 with no leading zero unless the
+//     octet is exactly "0" ("010.0.0.0" is not an address).
+//   - IPv6 is eight groups of 1-4 hex digits, one "::" at most and only
+//     standing for at least one all-zero group, or fewer groups with a
+//     trailing dotted IPv4 for the last 32 bits ("::ffff:192.0.2.1"). A zone
+//     ("fe80::1%eth0") is not an address here.
+//   - A CIDR is "<address>/<ones>": ones is decimal digits (leading zeros
+//     allowed, as Go's dtoi reads them: "/08" is /8), 0-32 for a dotted IPv4
+//     address and 0-128 for an IPv6 one, IPv4-mapped forms included
+//     ("::ffff:192.0.2.0/120" parses, "/33" on a dotted address does not).
+//     Host bits may be set; the prefix is the masked network address.
+//
+// The shapes exported for the leaves below (L083-L085):
+//
+//   parseIP(text)   -> {bytes} or null. bytes is 4 numbers for a dotted IPv4
+//                      address, 16 for an IPv6 one -- an IPv4-mapped address
+//                      keeps its 16 bytes, ffff and all.
+//   parseCIDR(text) -> {ip, bits} or null, ip an address as parseIP returns
+//                      it but masked to the prefix, bits the prefix length.
+//                      One normalisation, Go's own: an IPv4-mapped prefix of
+//                      96 bits or more is the IPv4 prefix it denotes in
+//                      IPNet.Contains and IPNet.String, so
+//                      "::ffff:10.0.0.0/104" is {ip: 10.0.0.0, bits: 8} and
+//                      "::ffff:0.0.0.0/96" is 0.0.0.0/0. A mapped prefix
+//                      shorter than /96 masks the ffff away and stays a
+//                      16-byte prefix. So a prefix's family is its byte
+//                      length, and bits is within that family.
+//
+// Containment then follows Go's IPNet.Contains, whose one surprise is that
+// a bare IPv4-mapped address counts as IPv4: "10.0.0.0/8" contains
+// "::ffff:10.1.2.3", but "::/0" does not contain "1.2.3.4" nor
+// "::ffff:1.2.3.4", and "0.0.0.0/0" does not contain "::1". Across families
+// nothing contains or intersects anything. Within a family a prefix
+// contains a prefix when it is no longer and their first bits agree, and
+// two prefixes intersect when their first min(bits) bits agree -- which is
+// OPA's contains-the-first-and-last-address and either-contains-the-other's-
+// start, said directly.
+//
+// net.cidr_is_valid is false for a non-string as for a malformed string,
+// never an error (OPA swallows its own operand check there). The other two
+// take two strings, both operand types checked before either is parsed.
+// net.cidr_contains parses its first operand as a CIDR only -- a bare
+// address there is Go's "invalid CIDR address: <text>" -- and its second as
+// an IP first, then as a CIDR, failing with OPA's "not a valid textual
+// representation of an IP address or CIDR: <text>". net.cidr_intersects
+// parses both as CIDRs only, a bare address on either side being the same
+// Go error. builtinError puts the builtin's name in front of each.
 
 import { builtinError, operandOf } from '../core/operands.js';
 import { defineBuiltin } from '../core/registry.js';
+import { isString } from '../core/value.js';
 
-const V4_PREFIX = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
-const hasV4Prefix = (ip) => ip.length === 16 && V4_PREFIX.every((b, i) => ip[i] === b);
-const to4 = (ip) => (ip.length === 4 ? ip : hasV4Prefix(ip) ? ip.slice(12) : null);
+const GROUP = /^[0-9a-fA-F]{1,4}$/;
+const OCTET = /^[0-9]+$/;
 
-function parseIPv4(s) {
-  const parts = s.split('.');
-  const ok = parts.length === 4 && parts.every((p) => /^(0|[1-9][0-9]{0,2})$/.test(p) && Number(p) <= 255);
-  return ok ? parts.map(Number) : null;
+/** The 4 bytes of a dotted IPv4 address, or null (no leading zeros, as Go). */
+function parseIPv4(text) {
+  const parts = text.split('.');
+  if (parts.length !== 4) return null;
+  const bytes = [];
+  for (const part of parts) {
+    if (!OCTET.test(part) || (part.length > 1 && part[0] === '0')) return null;
+    const value = Number(part);
+    if (value > 255) return null;
+    bytes.push(value);
+  }
+  return bytes;
 }
 
-// netip's IPv6 grammar (no zone): 16 bytes or null.
+/** The 16 bytes of an IPv6 address, or null. Zones never parse. */
 function parseIPv6(text) {
-  const ip = new Array(16).fill(0);
-  let [s, i, ellipsis] = [text, 0, -1];
-  if (s.startsWith('::')) [s, ellipsis] = [s.slice(2), 0];
-  while (s !== '' && i < 16) {
-    const group = /^[0-9a-fA-F]{1,4}/.exec(s)?.[0];
-    if (group === undefined) return null;
-    if (s[group.length] === '.') {
-      const v4 = (ellipsis >= 0 || i === 12) && i + 4 <= 16 ? parseIPv4(s) : null;
-      if (v4 === null) return null;
-      ip.splice(i, 4, ...v4);
-      [s, i] = ['', i + 4];
-      break;
-    }
-    const v = parseInt(group, 16);
-    [ip[i], ip[i + 1], i, s] = [v >> 8, v & 255, i + 2, s.slice(group.length)];
-    if (s === '') break;
-    if (s[0] !== ':' || s.length === 1) return null;
-    s = s.slice(1);
-    if (s[0] === ':') {
-      if (ellipsis >= 0) return null;
-      [ellipsis, s] = [i, s.slice(1)];
-    }
+  let rest = text;
+  if (rest.includes('.')) {
+    // A trailing dotted IPv4 stands for the last two groups.
+    const colon = rest.lastIndexOf(':');
+    const tail = colon === -1 ? null : parseIPv4(rest.slice(colon + 1));
+    if (tail === null) return null;
+    const hi = ((tail[0] << 8) | tail[1]).toString(16);
+    const lo = ((tail[2] << 8) | tail[3]).toString(16);
+    rest = `${rest.slice(0, colon)}:${hi}:${lo}`;
   }
-  if (s !== '') return null;
-  if (ellipsis < 0) return i === 16 ? ip : null;
-  if (i === 16) return null;
-  return [...ip.slice(0, ellipsis), ...new Array(16 - i).fill(0), ...ip.slice(ellipsis, i)];
+  const halves = rest.split('::');
+  if (halves.length > 2) return null;
+  const groupsOf = (half) => (half === '' ? [] : half.split(':'));
+  let groups;
+  if (halves.length === 2) {
+    const left = groupsOf(halves[0]);
+    const right = groupsOf(halves[1]);
+    // "::" stands for at least one all-zero group.
+    if (left.length + right.length > 7) return null;
+    groups = [...left, ...Array(8 - left.length - right.length).fill('0'), ...right];
+  } else {
+    groups = groupsOf(halves[0]);
+    if (groups.length !== 8) return null;
+  }
+  const bytes = [];
+  for (const group of groups) {
+    if (!GROUP.test(group)) return null;
+    const value = parseInt(group, 16);
+    bytes.push(value >> 8, value & 0xff);
+  }
+  return bytes;
 }
 
-// netip.ParseAddr without zones: {bytes (16), is4} or null.
-function parseAddr(s) {
-  for (const c of s) {
-    if (c === '.') {
-      const v4 = parseIPv4(s);
-      return v4 && { bytes: [...V4_PREFIX, ...v4], is4: true };
-    }
-    if (c === ':') {
-      const v6 = s.includes('%') ? null : parseIPv6(s);
-      return v6 && { bytes: v6, is4: false };
-    }
-    if (c === '%') return null;
-  }
-  return null;
-}
-
-/** net.ParseIP: the address's 16 bytes, or null. */
+/** parseIP(text): the address of the IP `text` ({bytes}), or null. */
 export function parseIP(text) {
-  return parseAddr(text)?.bytes ?? null;
+  if (!isString(text)) return null;
+  const bytes = text.includes(':') ? parseIPv6(text) : parseIPv4(text);
+  return bytes === null ? null : { bytes };
 }
 
-// Go's IP.Mask.
-function maskIP(ip, mask) {
-  let [a, m] = [ip, mask];
-  if (m.length === 16 && a.length === 4 && m.slice(0, 12).every((b) => b === 0xff)) m = m.slice(12);
-  if (m.length === 4 && hasV4Prefix(a)) a = a.slice(12);
-  return a.length === m.length ? a.map((b, i) => b & m[i]) : null;
+/** Whether 16 bytes are an IPv4-mapped address, ::ffff:a.b.c.d. */
+function isMapped(bytes) {
+  return bytes.length === 16
+    && bytes.slice(0, 10).every((byte) => byte === 0)
+    && bytes[10] === 0xff && bytes[11] === 0xff;
 }
 
-// Go's IP.Equal.
-function equalIP(a, b) {
-  if (a === null || b === null) return a === b;
-  if (a.length === b.length) return a.every((x, i) => x === b[i]);
-  const [short, long] = a.length < b.length ? [a, b] : [b, a];
-  return short.length === 4 && hasV4Prefix(long) && short.every((x, i) => x === long[12 + i]);
+/** `bytes` with every bit from `bits` on cleared. */
+function masked(bytes, bits) {
+  return bytes.map((byte, i) => {
+    const keep = Math.min(Math.max(bits - i * 8, 0), 8);
+    return byte & (0xff << (8 - keep)) & 0xff;
+  });
 }
 
-class IPNet {
-  constructor(ip, mask) {
-    this.ip = Object.freeze(ip);
-    this.mask = Object.freeze(mask);
-    this.ones = this.mask.reduce((n, b) => n + b.toString(2).replace(/0/g, '').length, 0);
-    this.bits = this.mask.length * 8;
-    Object.freeze(this);
-  }
-
-  /** Go's IPNet.Contains. */
-  contains(address) {
-    const nn = to4(this.ip) ?? (this.ip.length === 16 ? this.ip : null);
-    const m = this.mask.length === 16 && nn?.length === 4 ? this.mask.slice(12) : this.mask;
-    if (nn === null || nn.length !== m.length) return false;
-    const x = to4(address) ?? address;
-    return x.length === nn.length && x.every((b, i) => (nn[i] & m[i]) === (b & m[i]));
-  }
-
-  /** The network's last address (getLastIP). */
-  lastIP() {
-    const host = BigInt(this.bits - this.ones);
-    const first = this.ip.reduce((n, b) => (n << 8n) | BigInt(b), 0n);
-    const last = first | ((1n << host) - 1n);
-    return Array.from({ length: this.bits / 8 }, (_, i) => Number((last >> BigInt(8 * (this.bits / 8 - 1 - i))) & 255n));
-  }
-
-  /** net.cidr_contains of this network and `text`: whether it holds that address or network; null if it is neither. */
-  covers(text) {
-    const ip = parseIP(text);
-    if (ip !== null) return this.contains(ip);
-    const other = parseCIDR(text)?.net;
-    if (other === undefined) return null;
-    const plainV6 = (n) => n.ip.length === 16 && n.mask.length === 16 && to4(n.ip) === null;
-    if (plainV6(this) && plainV6(other)) return this.ones <= other.ones && equalIP(this.ip, maskIP(other.ip, this.mask));
-    return this.contains(other.ip) && this.contains(other.lastIP());
-  }
-}
-
-/** net.ParseCIDR: {ip (16 bytes), net (an IPNet)}, or null. */
+/**
+ * parseCIDR(text): the {ip, bits} prefix of the CIDR `text`, or null. ip is
+ * the masked network address; an IPv4-mapped prefix of 96+ bits comes back
+ * as the IPv4 prefix (4 bytes, bits - 96), as Go's IPNet reads it.
+ */
 export function parseCIDR(text) {
+  if (!isString(text)) return null;
   const slash = text.indexOf('/');
-  const addr = slash < 0 ? null : parseAddr(text.slice(0, slash));
-  const digits = text.slice(slash + 1);
-  if (addr === null || !/^[0-9]+$/.test(digits)) return null;
-  const bits = addr.is4 ? 32 : 128;
-  const ones = Number(digits);
-  if (ones > bits) return null;
-  const mask = Array.from({ length: bits / 8 }, (_, i) => 0xff & ~(0xff >> Math.min(8, Math.max(0, ones - 8 * i))));
-  return { ip: addr.bytes, net: new IPNet(maskIP(addr.bytes, mask), mask) };
+  if (slash === -1) return null;
+  const address = parseIP(text.slice(0, slash));
+  if (address === null) return null;
+  // Go's dtoi: decimal digits, leading zeros allowed, and a value past
+  // 0xffffff does not parse at all, however many zeros precede it does not
+  // matter -- the value is what is bounded.
+  const mask = text.slice(slash + 1);
+  if (!OCTET.test(mask)) return null;
+  let bits = 0;
+  for (const digit of mask) {
+    bits = bits * 10 + (digit.charCodeAt(0) - 48);
+    if (bits > 0xffffff) return null;
+  }
+  if (bits > address.bytes.length * 8) return null;
+  const network = masked(address.bytes, bits);
+  if (bits >= 96 && isMapped(network)) {
+    return { ip: { bytes: network.slice(12) }, bits: bits - 96 };
+  }
+  return { ip: { bytes: network }, bits };
 }
 
-// getNetFromOperand: the IPNet operand `value` names, for builtin `name`.
-function netOf(name, value) {
-  const text = operandOf(name, 1, value, 'string');
-  const parsed = parseCIDR(text);
-  if (parsed === null) throw builtinError(name, `invalid CIDR address: ${text}`);
-  return parsed.net;
+/** Whether the first `bits` bits of two same-length byte arrays agree. */
+function agree(a, b, bits) {
+  const x = masked(a, bits);
+  const y = masked(b, bits);
+  return x.every((byte, i) => byte === y[i]);
 }
 
-defineBuiltin('net.cidr_is_valid', { fn: ([s]) => typeof s === 'string' && parseCIDR(s) !== null });
+/**
+ * Whether prefix `a` contains the address `bytes`. A bare IPv4-mapped
+ * address counts as IPv4, as Go's IPNet.Contains converts it with To4.
+ */
+function containsAddress(a, bytes) {
+  const view = isMapped(bytes) ? bytes.slice(12) : bytes;
+  return view.length === a.ip.bytes.length && agree(a.ip.bytes, view, a.bits);
+}
+
+/** Whether prefix `a` contains prefix `b` whole. */
+function containsPrefix(a, b) {
+  return a.ip.bytes.length === b.ip.bytes.length
+    && a.bits <= b.bits
+    && agree(a.ip.bytes, b.ip.bytes, a.bits);
+}
+
+/**
+ * The prefix as written, without mapped normalisation: 16 masked bytes and
+ * the written bits for a colon-written prefix, else null. OPA's
+ * net.cidr_contains keeps both sides in written form when both are
+ * colon-written, so "::/0" contains "::ffff:10.0.0.0/104".
+ */
+function writtenPrefix(text) {
+  const slash = text.indexOf('/');
+  if (slash === -1 || !text.slice(0, slash).includes(':')) return null;
+  const address = parseIP(text.slice(0, slash));
+  const mask = text.slice(slash + 1);
+  if (address === null || !OCTET.test(mask)) return null;
+  let bits = 0;
+  for (const digit of mask) {
+    bits = bits * 10 + (digit.charCodeAt(0) - 48);
+    if (bits > 0xffffff) return null;
+  }
+  if (bits > 128) return null;
+  return { ip: { bytes: masked(address.bytes, bits) }, bits };
+}
+
+/** Whether prefixes `a` and `b` share any address. */
+function intersects(a, b) {
+  return a.ip.bytes.length === b.ip.bytes.length
+    && agree(a.ip.bytes, b.ip.bytes, Math.min(a.bits, b.bits));
+}
+
+/** The two string operands of `name`, both types checked before any parsing. */
+function operands(name, a, b) {
+  return [operandOf(name, 1, a, 'string'), operandOf(name, 2, b, 'string')];
+}
+
+/** The prefix `text` names, or Go's builtin error for `name`. */
+function prefixOperand(name, text) {
+  const prefix = parseCIDR(text);
+  if (prefix === null) throw builtinError(name, `invalid CIDR address: ${text}`);
+  return prefix;
+}
+
+defineBuiltin('net.cidr_is_valid', {
+  fn: ([value]) => isString(value) && parseCIDR(value) !== null,
+});
 
 defineBuiltin('net.cidr_contains', {
   fn: ([a, b]) => {
-    const NAME = 'net.cidr_contains';
-    const covered = netOf(NAME, a).covers(operandOf(NAME, 1, b, 'string'));
-    if (covered === null) throw builtinError(NAME, `not a valid textual representation of an IP address or CIDR: ${b}`);
-    return covered;
+    const [left, right] = operands('net.cidr_contains', a, b);
+    const prefix = prefixOperand('net.cidr_contains', left);
+    const address = parseIP(right);
+    if (address !== null) return containsAddress(prefix, address.bytes);
+    const other = parseCIDR(right);
+    if (other === null) {
+      throw builtinError(
+        'net.cidr_contains',
+        `not a valid textual representation of an IP address or CIDR: ${right}`,
+      );
+    }
+    const writtenLeft = writtenPrefix(left);
+    const writtenRight = writtenPrefix(right);
+    if (writtenLeft !== null && writtenRight !== null) {
+      return containsPrefix(writtenLeft, writtenRight);
+    }
+    return containsPrefix(prefix, other);
   },
 });
 
 defineBuiltin('net.cidr_intersects', {
   fn: ([a, b]) => {
-    const [x, y] = [netOf('net.cidr_intersects', a), netOf('net.cidr_intersects', b)];
-    return x.contains(y.ip) || y.contains(x.ip);
+    const [left, right] = operands('net.cidr_intersects', a, b);
+    return intersects(
+      prefixOperand('net.cidr_intersects', left),
+      prefixOperand('net.cidr_intersects', right),
+    );
   },
 });
