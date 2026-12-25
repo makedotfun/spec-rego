@@ -1,122 +1,137 @@
 // L081-semver: semver.is_valid, semver.compare. Its row is in DESIGN.md "Leaves".
 //
-// Matches OPA v1.23.0 (v1/topdown/semver.go over internal/semver/semver.go, a strict SemVer 2.0.0 reader): a
-// version is a leading "v", three core numbers, an optional "-pre" section and an optional "+meta" section.
-// The corners a quick port gets wrong:
+// Strict Semantic Versioning 2.0.0, as OPA v1.23.0 checks it: a version is
+// MAJOR.MINOR.PATCH with no leading zero in any of the three numbers, then an
+// optional pre-release of dot-separated identifiers ([0-9A-Za-z-], none
+// empty, a purely numeric one with no leading zero), then optional build
+// metadata of dot-separated identifiers (none empty, leading zeros allowed).
+// Anything else -- a missing part, a "v" prefix, an empty section, a stray
+// character -- is not a version. OPA stores the three numbers as Go int64
+// (internal/semver Version), so a core number above 9223372036854775807
+// fails to parse there and is not a version either; pre-release identifiers
+// stay strings, so a huge numeric one is still valid.
 //
-// - only a lowercase "v" is dropped, once; "V1.2.3" and "vv1.2.3" have no valid major number;
-// - the text is cut at its first "+" for metadata, and only the part before it at its first "-" for pre-release,
-//   so "1.2.3+a-b" is valid, "1.2.3+a+b" is not (metadata allows neither "+" nor an empty identifier);
-// - metadata and pre-release identifiers are [0-9A-Za-z-]+ joined by single dots; metadata may keep leading
-//   zeroes ("1.2.3+01"), a pre-release identifier that is all digits may not ("1.2.3-0a" is fine, "1.2.3-01" is not);
-// - each core number is a non-empty all-digit decimal with no leading zero and at most 9223372036854775807;
-// - comparing pre-release identifiers: all-digit ones rank below the rest, and Go's strconv.Atoi reads them, so
-//   an all-digit identifier past the int64 range clamps to 9223372036854775807 and may compare equal to it;
-//   metadata has no say in the order.
-//
-// A wrong operand type is OPA's ordinary operand error. semver.is_valid's declaration takes any, and OPA answers
-// false for a non-string rather than erroring; semver.compare rejects a bad string as a builtin error, naming the
-// operand position and the string in Go's quoted form.
+// semver.is_valid takes any value (its catalogue declaration is
+// (any) => boolean): a non-string, or a string that is not a version, is
+// simply false, never an error. semver.compare takes two strings; one that
+// is not a version is OPA's eval_builtin_error naming the operand, thrown
+// always (whether it stops the query is the evaluator's strict switch).
+// Precedence is the specification's: the three numbers first, a version
+// with a pre-release before the same version without, pre-release
+// identifiers compared left to right (numeric ones numerically and below
+// alphanumeric ones, alphanumeric ones in ASCII order, a shorter list
+// below a longer one it prefixes), and build metadata ignored. One OPA
+// quirk, from its coreos/go-semver lineage: an identifier counts as
+// numeric for comparison only when it fits in a Go int64. A purely numeric
+// identifier above 9223372036854775807 is compared as alphanumeric --
+// ASCII order against everything, above every int64 numeric -- so
+// 1.0.0-9223372036854775808 precedes 1.0.0-10000000000000000000 in
+// neither direction by magnitude: '9' > '1' decides.
 
 import { num } from '../core/number.js';
 import { builtinError, operandOf } from '../core/operands.js';
 import { defineBuiltin } from '../core/registry.js';
 import { quote } from '../core/text.js';
+import { isString } from '../core/value.js';
 
-const MAX_I64 = 9223372036854775807n;
-const DIGITS = /^[0-9]+$/;
-const IDENTIFIERS = /^[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$/;
+const CORE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+const IDENTIFIER = /^[0-9A-Za-z-]+$/;
+const NUMERIC = /^[0-9]+$/;
+const MAX_INT64 = '9223372036854775807';
 
-/** Go's strings.Cut: the text before the first `sep`, the text from after it, and whether `sep` was found. */
-function cut(text, sep) {
-  const at = text.indexOf(sep);
-  return at < 0 ? [text, '', false] : [text.slice(0, at), text.slice(at + sep.length), true];
+/** The identifiers of one dot-separated section, or null when any is empty or holds a stray character. */
+function identifiers(section) {
+  const parts = section.split('.');
+  return parts.every((part) => IDENTIFIER.test(part)) ? parts : null;
 }
 
-/** Whether an identifier is all digits with a leading zero (a numeric pre-release identifier out of spec). */
-const leadingZero = (id) => id.length > 1 && id[0] === '0' && DIGITS.test(id);
-
-/** A core number as Go's parseNumeric reads it, or null: digits, no leading zero, within the signed 64-bit range. */
-function coreNumber(text) {
-  if (text === '' || !DIGITS.test(text) || (text.length > 1 && text[0] === '0')) return null;
-  const value = BigInt(text);
-  return value > MAX_I64 ? null : value;
-}
-
-/** The parsed version {major, minor, patch, pre}, or null: its metadata is checked but never kept. */
-function parseVersion(text) {
-  const body = text.startsWith('v') ? text.slice(1) : text;
-  const [beforeMeta, metadata, metaCut] = cut(body, '+');
-  if (metaCut && !IDENTIFIERS.test(metadata)) return null;
-  const [core, pre, preCut] = cut(beforeMeta, '-');
-  if (preCut && (!IDENTIFIERS.test(pre) || pre.split('.').some(leadingZero))) return null;
-  const fields = core.split('.');
-  if (fields.length !== 3) return null;
-  const [major, minor, patch] = fields.map(coreNumber);
-  if (major === null || minor === null || patch === null) return null;
-  return { major, minor, patch, pre };
-}
-
-/** Go's strconv.Atoi on an all-digit string: the exact integer inside int64, the int64 maximum for anything past. */
-function atoiClamped(digits) {
-  const value = BigInt(digits);
-  return value > MAX_I64 ? MAX_I64 : value;
-}
-
-/** One pre-release identifier against another: -1, 0 or 1 by SemVer item 11 and Go's Atoi comparison. */
-function compareIdentifier(left, right) {
-  const leftNumeric = DIGITS.test(left);
-  const rightNumeric = DIGITS.test(right);
-  if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
-  if (!leftNumeric) return left === right ? 0 : (left < right ? -1 : 1);
-  const a = atoiClamped(left);
-  const b = atoiClamped(right);
-  return a === b ? 0 : (a < b ? -1 : 1);
-}
-
-/** The pre-release sections: field by field on dots, an absent section ranking above every present one. */
-function comparePre(left, right) {
-  if (left === right) return 0;
-  if (left === '') return 1;
-  if (right === '') return -1;
-  let [a, aRest] = cut(left, '.');
-  let [b, bRest] = cut(right, '.');
-  for (;;) {
-    const order = compareIdentifier(a, b);
-    if (order !== 0) return order;
-    if (aRest === '' && bRest === '') return 0;
-    if (aRest === '') return -1;
-    if (bRest === '') return 1;
-    [a, aRest] = cut(aRest, '.');
-    [b, bRest] = cut(bRest, '.');
+/**
+ * `text` parsed as a strict SemVer: {core: [major, minor, patch] as digit
+ * strings, pre: pre-release identifiers or null}, or null when it is not one.
+ */
+function parse(text) {
+  let rest = text;
+  const plus = rest.indexOf('+');
+  if (plus !== -1) {
+    if (identifiers(rest.slice(plus + 1)) === null) return null;
+    rest = rest.slice(0, plus);
   }
-}
-
-/** Two parsed versions in OPA's order: major, minor, patch, then pre-release. */
-function compareVersions(left, right) {
-  for (const field of ['major', 'minor', 'patch']) {
-    if (left[field] !== right[field]) return left[field] < right[field] ? -1 : 1;
+  let pre = null;
+  const dash = rest.indexOf('-');
+  if (dash !== -1) {
+    pre = identifiers(rest.slice(dash + 1));
+    if (pre === null) return null;
+    if (pre.some((id) => NUMERIC.test(id) && id.length > 1 && id[0] === '0')) return null;
+    rest = rest.slice(0, dash);
   }
-  return comparePre(left.pre, right.pre);
+  const core = CORE.exec(rest);
+  if (core === null) return null;
+  const parts = [core[1], core[2], core[3]];
+  // Go int64 range, as OPA's parser enforces: longer than 19 digits, or
+  // 19 digits past the maximum, does not parse.
+  if (parts.some((part) => compareDigits(part, MAX_INT64) > 0)) return null;
+  return { core: parts, pre };
 }
 
-/** The builtin error for a string operand that does not parse: `operand <pos>: string "<text>" is not a valid SemVer`. */
-function invalidVersion(pos, text) {
-  return builtinError('semver.compare', `operand ${pos}: string ${quote(text)} is not a valid SemVer`);
+/** Two digit strings with no leading zero, compared as numbers of any size. */
+function compareDigits(a, b) {
+  if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
+/** Whether `id` is numeric for comparison: purely digits and within Go int64. */
+function isNumericForCompare(id) {
+  return NUMERIC.test(id) && compareDigits(id, MAX_INT64) <= 0;
+}
+
+/** Two pre-release identifiers: numeric below alphanumeric, each kind in its own order. */
+function compareIdentifier(a, b) {
+  const aNumeric = isNumericForCompare(a);
+  const bNumeric = isNumericForCompare(b);
+  if (aNumeric && bNumeric) return compareDigits(a, b);
+  if (aNumeric !== bNumeric) return aNumeric ? -1 : 1;
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
+/** -1, 0 or 1 as parsed version `a` precedes, equals or follows `b`; build metadata never reaches here. */
+function compareParsed(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    const c = compareDigits(a.core[i], b.core[i]);
+    if (c !== 0) return c;
+  }
+  if (a.pre === null || b.pre === null) {
+    if (a.pre === b.pre) return 0;
+    return a.pre === null ? 1 : -1;
+  }
+  const len = Math.min(a.pre.length, b.pre.length);
+  for (let i = 0; i < len; i += 1) {
+    const c = compareIdentifier(a.pre[i], b.pre[i]);
+    if (c !== 0) return c;
+  }
+  return Math.sign(a.pre.length - b.pre.length);
+}
+
+/** Operand `pos` of semver.compare as a parsed version, or OPA's builtin error naming it. */
+function versionOperand(pos, text) {
+  const parsed = parse(text);
+  if (parsed === null) {
+    throw builtinError('semver.compare', `operand ${pos}: string ${quote(text)} is not a valid SemVer`);
+  }
+  return parsed;
 }
 
 defineBuiltin('semver.is_valid', {
-  fn: ([value]) => typeof value === 'string' && parseVersion(value) !== null,
+  fn: ([value]) => isString(value) && parse(value) !== null,
 });
 
 defineBuiltin('semver.compare', {
-  fn: (args) => {
-    const leftText = operandOf('semver.compare', 1, args[0], 'string');
-    const rightText = operandOf('semver.compare', 2, args[1], 'string');
-    const left = parseVersion(leftText);
-    if (left === null) throw invalidVersion(1, leftText);
-    const right = parseVersion(rightText);
-    if (right === null) throw invalidVersion(2, rightText);
-    return num(compareVersions(left, right));
+  // Both operand types are checked before either string is parsed, as OPA
+  // validates a builtin's declared argument types before running it: a
+  // non-string second operand is an eval_type_error even when the first
+  // string is not a version. Two invalid strings name operand 1 first.
+  fn: ([a, b]) => {
+    const left = operandOf('semver.compare', 1, a, 'string');
+    const right = operandOf('semver.compare', 2, b, 'string');
+    return num(BigInt(compareParsed(versionOperand(1, left), versionOperand(2, right))));
   },
 });
