@@ -4,8 +4,15 @@
 // the variable bindings at one point of a body: persistent, so bind() returns a new Env and changes nothing, and a
 // backtracking evaluator can keep every Env it was handed.
 
+import { beginQuery } from './begin.js';
 import { InternalError } from './errors.js';
+import { landedRule } from './landed.js';
 import { ruleOf } from './registry.js';
+
+// The value of the default of `rs`, a complete rule that no definition gives any.
+function defaultOf(rs, ctx) {
+  return rs.kind === 'complete' && rs.default !== null ? landedRule('default', 'value')?.(rs, ctx) : undefined;
+}
 
 class RuleCache {
   #ctx;
@@ -21,7 +28,7 @@ class RuleCache {
       const entry = ruleOf(rs.kind);
       if (entry !== null && typeof entry === 'object' && typeof entry.value === 'function') {
         const val = entry.value(rs, this.#ctx);
-        this.#store.set(rs, val);
+        this.#store.set(rs, val === undefined ? defaultOf(rs, this.#ctx) : val);
         return true;
       }
     }
@@ -54,9 +61,11 @@ export class Context {
   /**
    * `program` the compiled program (core/compile.js); `data` the base document (a RegoObject); `input` the input
    * document, or undefined when there is none; `strict` whether a builtin's error stops the query
-   * (`--strict-builtin-errors`); `overrides` what `with` replaced (null, or the with leaves' own record).
+   * (`--strict-builtin-errors`); `overrides` what `with` replaced (null, or the with leaves' own record). The first
+   * Context of a query begins it (core/begin.js); `begun` says that it has.
    */
-  constructor({ program, data, input, strict = false, overrides = null, builtinErrors = [] }) {
+  constructor({ program, data, input, strict = false, overrides = null, builtinErrors = [], begun = false }) {
+    if (!begun) beginQuery(program, data);
     this.program = program;
     this.data = data;
     this.input = input;
@@ -69,7 +78,7 @@ export class Context {
   /** A Context like this one with `changes` applied and an empty cache; builtin errors are still collected here. */
   derive(changes) {
     const { program, data, input, strict, overrides, builtinErrors } = this;
-    return new Context({ program, data, input, strict, overrides, ...changes, builtinErrors });
+    return new Context({ program, data, input, strict, overrides, ...changes, builtinErrors, begun: true });
   }
 }
 
