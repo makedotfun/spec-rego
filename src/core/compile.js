@@ -6,8 +6,16 @@
 // first stage that fails.
 
 import { ruleOf, STAGES, stageOf } from './registry.js';
+import { takePackageRows } from './syntax.js';
 
 export { STAGES };
+
+const loaders = [];
+
+/** Registers `load(program)`, run before any stage: what OPA refuses while it loads the modules, before it compiles. */
+export function beforeStages(load) {
+  loaders.push(load);
+}
 
 const reviews = [];
 
@@ -28,24 +36,37 @@ export function afterStages(finish) {
   finishers.push(finish);
 }
 
+// Each Module node told the row its package clause is on (`row`), which its text, begun there, does not say.
+function placeModules(modules) {
+  const rows = takePackageRows(modules.length);
+  if (rows.length === modules.length) modules.forEach((module, i) => Object.assign(module, { row: rows[i] }));
+}
+
+// The stage `name` over `program`: an error no review takes back is thrown.
+function runStage(name, program) {
+  try {
+    stageOf(name)(program);
+  } catch (error) {
+    if (!reviews.some((review) => review(name, error, program) === true)) throw error;
+  }
+}
+
+/** The steps of a compile, in order, each a function of the program: its registered stages, then what follows them. */
+export function compileSteps() {
+  return [...STAGES.filter((name) => stageOf(name) !== undefined).map((name) => (program) => runStage(name, program)), ...finishers];
+}
+
 /** The program of the parsed `modules` (Module nodes, in the order given) and `query` (a body), compiled. */
 export function compileProgram(modules, query) {
   const program = { modules, query, tree: null };
+  placeModules(modules);
+  for (const load of loaders) load(program);
   // A rule kind may need the parsed program readied before any stage judges it (the
   // complete leaf's ground non-string query segments); most register no such step.
   const complete = ruleOf('complete');
   if (complete !== null && typeof complete === 'object' && typeof complete.prepare === 'function') {
     complete.prepare(program);
   }
-  for (const name of STAGES) {
-    const stage = stageOf(name);
-    if (stage === undefined) continue;
-    try {
-      stage(program);
-    } catch (error) {
-      if (!reviews.some((review) => review(name, error, program) === true)) throw error;
-    }
-  }
-  for (const finish of finishers) finish(program);
+  for (const step of compileSteps()) step(program);
   return program;
 }
