@@ -50,20 +50,28 @@ class RuleCache {
   }
 }
 
+const openings = [];
+
+/** Registers `check(ctx)`, run once a query, when its first Context is made: the program and its data have met. */
+export function beforeEvaluation(check) {
+  openings.push(check);
+}
+
 export class Context {
   /**
    * `program` the compiled program (core/compile.js); `data` the base document (a RegoObject); `input` the input
    * document, or undefined when there is none; `strict` whether a builtin's error stops the query
    * (`--strict-builtin-errors`); `overrides` what `with` replaced (null, or the with leaves' own record).
    */
-  constructor({ program, data, input, strict = false, overrides = null, builtinErrors = [] }) {
+  constructor({ program, data, input, strict = false, overrides = null, builtinErrors = null }) {
     this.program = program;
     this.data = data;
     this.input = input;
     this.strict = strict;
     this.overrides = overrides;
     this.cache = new RuleCache(this);
-    this.builtinErrors = builtinErrors;
+    this.builtinErrors = builtinErrors ?? [];
+    if (builtinErrors === null) for (const check of openings) check(this);
   }
 
   /** A Context like this one with `changes` applied and an empty cache; builtin errors are still collected here. */

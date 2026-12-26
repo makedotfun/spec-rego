@@ -5,6 +5,7 @@
 // RegoError holding all it found, in OPA's order, and the stages after it never run, as OPA's compiler stops at the
 // first stage that fails.
 
+import { CODES, RegoError } from './errors.js';
 import { ruleOf, STAGES, stageOf } from './registry.js';
 import { takePackageRows } from './syntax.js';
 
@@ -56,9 +57,34 @@ export function compileSteps() {
   return [...STAGES.filter((name) => stageOf(name) !== undefined).map((name) => (program) => runStage(name, program)), ...finishers];
 }
 
+// The refusals of the `modules` stage that OPA's own stages up to its rule conflicts give, by their words.
+const EARLY_TYPE_ERRORS = ['conflicting rules ', 'multiple default rules ', 'with keyword '];
+
+// Whether OPA refuses a program with `error` only after its rule conflicts.
+function isLate({ code, message }) {
+  if (code === CODES.unsafeVar || code === CODES.recursion) return true;
+  return code === CODES.type && !EARLY_TYPE_ERRORS.some((words) => message.startsWith(words));
+}
+
+// Runs the steps of a compile. OPA holds the rules against the base document in its `conflicts` stage, and the compiler
+// here never sees that document: what OPA refuses after that is kept as the program's `refusal`, thrown once the data
+// has been checked (eval/base-virtual/conflicts.js). A program with no query is never evaluated, so nothing is kept.
+function runSteps(program) {
+  const early = STAGES.slice(0, STAGES.indexOf('conflicts') + 1).filter((name) => stageOf(name) !== undefined).length;
+  for (const [i, step] of compileSteps().entries()) {
+    try {
+      step(program);
+    } catch (error) {
+      if (!(error instanceof RegoError) || program.query.length === 0 || (i < early && !isLate(error))) throw error;
+      program.refusal = error;
+      return;
+    }
+  }
+}
+
 /** The program of the parsed `modules` (Module nodes, in the order given) and `query` (a body), compiled. */
 export function compileProgram(modules, query) {
-  const program = { modules, query, tree: null };
+  const program = { modules, query, tree: null, refusal: null };
   placeModules(modules);
   for (const load of loaders) load(program);
   // A rule kind may need the parsed program readied before any stage judges it (the
@@ -67,6 +93,6 @@ export function compileProgram(modules, query) {
   if (complete !== null && typeof complete === 'object' && typeof complete.prepare === 'function') {
     complete.prepare(program);
   }
-  for (const step of compileSteps()) step(program);
+  runSteps(program);
   return program;
 }
