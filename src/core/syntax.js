@@ -52,6 +52,17 @@ export const UNIFY = infixBuiltin('=');
 /** The root documents: a variable of one of these names is a ref (`data`, `input`). */
 export const ROOT_DOCUMENTS = Object.freeze(['data', 'input']);
 
+// The rows of the `package` keywords the parser asked about since they were last taken: a parse that succeeds asks
+// about one, its own package clause's (a keyword with a dot right behind it is a name), and a query about none.
+let packageRows = [];
+
+/** The rows of the package clauses of the last `count` modules parsed, in the order they were; all rows are forgotten. */
+export function takePackageRows(count) {
+  const rows = packageRows.slice(Math.max(packageRows.length - count, 0));
+  packageRows = [];
+  return rows;
+}
+
 /**
  * The key `token`'s syntax is registered under (core/registry.js): its text for `punct` and `keyword` tokens, else
  * its type. The empty set `set()`, three tokens, is the parser core's to spot: its term key is `set()`. A keyword
@@ -59,6 +70,7 @@ export const ROOT_DOCUMENTS = Object.freeze(['data', 'input']);
  */
 export function tokenKey(token) {
   if (keywordRef(token)) return 'ident';
+  if (token.type === 'keyword' && token.value === 'package') packageRows.push(token.line);
   if (token.type === 'punct' || token.type === 'keyword') return token.value;
   return token.type;
 }
